@@ -231,8 +231,7 @@ pub fn apply_token_scope(
         f.edit_files |= pre_scope.is_admin() || pre_scope.features.edit_files;
         f.exec_containers |= pre_scope.is_admin() || pre_scope.features.exec_containers;
         f.manage_backup |= pre_scope.is_admin() || pre_scope.features.manage_backup;
-        f.manage_monitoring |=
-            pre_scope.is_admin() || pre_scope.features.manage_monitoring;
+        f.manage_monitoring |= pre_scope.is_admin() || pre_scope.features.manage_monitoring;
         f.edit_compose |= pre_scope.is_admin() || pre_scope.features.edit_compose;
         f.edit_units |= pre_scope.is_admin() || pre_scope.features.edit_units;
         f.run_commands |= pre_scope.is_admin() || pre_scope.features.run_commands;
@@ -669,7 +668,7 @@ mod security_tests {
             ops: None,
             service_creates: None,
             manage_created: false,
-        create_domain: None,
+            create_domain: None,
             browser_login: None,
             read_other_service_files: false,
         };
@@ -704,7 +703,7 @@ mod security_tests {
             ops: None,
             service_creates: None,
             manage_created: false,
-        create_domain: None,
+            create_domain: None,
             browser_login: None,
             read_other_service_files: false,
         };
@@ -728,7 +727,7 @@ mod security_tests {
             ops: None,
             service_creates: None,
             manage_created: false,
-        create_domain: None,
+            create_domain: None,
             browser_login: None,
             read_other_service_files: false,
         };
@@ -746,7 +745,7 @@ mod security_tests {
                 ops: None,
                 service_creates: None,
                 manage_created: false,
-            create_domain: None,
+                create_domain: None,
                 browser_login: None,
                 read_other_service_files: false,
             },
@@ -773,7 +772,7 @@ mod security_tests {
                 ops: None,
                 service_creates: None,
                 manage_created: false,
-            create_domain: None,
+                create_domain: None,
                 browser_login: None,
                 read_other_service_files: false,
             },
@@ -798,7 +797,7 @@ mod security_tests {
                 ops: None,
                 service_creates: None,
                 manage_created: false,
-            create_domain: None,
+                create_domain: None,
                 browser_login: None,
                 read_other_service_files: false,
             },
@@ -817,7 +816,7 @@ mod security_tests {
                 ops: None,
                 service_creates: None,
                 manage_created: false,
-            create_domain: None,
+                create_domain: None,
                 browser_login: None,
                 read_other_service_files: false,
             },

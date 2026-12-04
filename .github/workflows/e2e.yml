@@ -25,6 +25,7 @@ jobs:
       DDM_USER: admin
       DDM_PASS: ci-admin-pass
       E2E_SVC: e2e-svc
+      DDM_EXPECT_RUNTIME: docker
       CHROME_PATH: /usr/bin/google-chrome
     steps:
       - uses: actions/checkout@v7

@@ -21,6 +21,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub docker: DockerConfig,
     #[serde(default)]
+    pub runtime: RuntimeConfig,
+    #[serde(default)]
     pub logging: LoggingConfig,
     #[serde(default)]
     pub security: SecurityConfig,
@@ -112,6 +114,7 @@ impl Default for AppConfig {
             server: ServerConfig::default(),
             paths: PathsConfig::default(),
             docker: DockerConfig::default(),
+            runtime: RuntimeConfig::default(),
             logging: LoggingConfig::default(),
             security: SecurityConfig::default(),
             backup: BackupConfig::default(),
@@ -278,6 +281,200 @@ impl Default for DockerConfig {
         Self {
             socket: default_docker_socket(),
             compose_command: default_compose_command(),
+        }
+    }
+}
+
+/// Container engine backing DDM. Podman is consumed through its
+/// Docker-compatible API socket, so the same `DockerApi` implementation
+/// can serve both engines.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEngine {
+    #[default]
+    Docker,
+    Podman,
+}
+
+/// Whether containers live in the rootful engine or a rootless user's
+/// engine. Rootless operation is socket-mediated: compose clients still
+/// talk to the configured user socket, while systemd remains a system-level
+/// supervisor for the compose client process.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    #[default]
+    Rootful,
+    Rootless,
+}
+
+/// Runtime-specific settings. All fields are optional so the legacy
+/// top-level `docker:` section remains a complete Docker configuration.
+/// Once `engine: podman` is selected, Podman-compatible defaults are used
+/// unless a field is explicitly overridden here.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RuntimeConfig {
+    #[serde(default)]
+    pub engine: RuntimeEngine,
+    /// API socket. Docker defaults to legacy `docker.socket`;
+    /// rootful Podman to `/run/podman/podman.sock`. Rootless mode requires
+    /// this to be set explicitly (normally `/run/user/<uid>/podman/podman.sock`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
+    /// Compose provider argv. Podman defaults to `[podman, compose]` for
+    /// rootful mode and `[docker-compose]` for rootless mode; Docker keeps
+    /// legacy `docker.compose_command` unless overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_command: Option<Vec<String>>,
+    /// Extra environment for compose invocations and generated units.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub compose_env: HashMap<String, String>,
+    /// Runtime CLI argv used for operations such as image load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_command: Option<Vec<String>>,
+    /// rootless is descriptive for socket-mediated operation; the owning
+    /// user is recorded for documentation, validation, and future user-scoped
+    /// execution backends.
+    #[serde(default)]
+    pub mode: RuntimeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Unit dependency. Empty string explicitly omits Requires/After lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub systemd_dependency: Option<String>,
+    /// Override generated unit User=. Empty string omits the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_user: Option<String>,
+    /// Override generated unit Group=. Empty string omits the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_group: Option<String>,
+    /// Additional rootless users services may be assigned to via
+    /// `meta.yaml: runtime_user`. `runtime.user` is always allowed and is
+    /// the default for services without an explicit assignment. Only
+    /// meaningful with `mode: rootless`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<RuntimeUserConfig>,
+}
+
+/// An additional allowed rootless runtime user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeUserConfig {
+    /// OS user name (also the value used in `meta.yaml: runtime_user`).
+    pub user: String,
+    /// Explicit API socket. When omitted the conventional
+    /// `/run/user/<uid>/podman/podman.sock` is derived from the user's uid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
+}
+
+impl AppConfig {
+    pub fn runtime_socket(&self) -> String {
+        if let Some(s) = &self.runtime.socket {
+            return s.clone();
+        }
+        match (self.runtime.engine, self.runtime.mode) {
+            (RuntimeEngine::Docker, _) => self.docker.socket.clone(),
+            (RuntimeEngine::Podman, RuntimeMode::Rootful) => "/run/podman/podman.sock".to_string(),
+            (RuntimeEngine::Podman, RuntimeMode::Rootless) => String::new(),
+        }
+    }
+
+    pub fn runtime_compose_command(&self) -> Vec<String> {
+        if let Some(cmd) = &self.runtime.compose_command {
+            return cmd.clone();
+        }
+        match (self.runtime.engine, self.runtime.mode) {
+            (RuntimeEngine::Docker, _) => self.docker.compose_command.clone(),
+            (RuntimeEngine::Podman, RuntimeMode::Rootful) => {
+                vec!["podman".into(), "compose".into()]
+            }
+            // For rootless Podman the reliable composition model is a
+            // Docker-compatible compose client talking to the user's API
+            // socket. `podman compose` run as root would target rootful
+            // Podman storage instead.
+            (RuntimeEngine::Podman, RuntimeMode::Rootless) => vec!["docker-compose".into()],
+        }
+    }
+
+    pub fn runtime_cli_command(&self) -> Vec<String> {
+        if let Some(cmd) = &self.runtime.cli_command {
+            return cmd.clone();
+        }
+        match (self.runtime.engine, self.runtime.mode) {
+            // Rootless Podman is reached through its Docker-compatible API
+            // socket; a root-run `podman load` would target rootful storage.
+            (RuntimeEngine::Podman, RuntimeMode::Rootless) => vec!["docker".into()],
+            (RuntimeEngine::Docker, _) => vec!["docker".into()],
+            (RuntimeEngine::Podman, RuntimeMode::Rootful) => vec!["podman".into()],
+        }
+    }
+
+    fn runtime_environment(&self) -> HashMap<String, String> {
+        let mut env = self.runtime.compose_env.clone();
+        if self.runtime.engine == RuntimeEngine::Podman {
+            let socket = self.runtime_socket();
+            if !socket.is_empty() {
+                // Docker-compatible compose/CLI clients use DOCKER_HOST;
+                // Podman's own CLI/provider path uses CONTAINER_HOST. Podman
+                // ignores DOCKER_HOST and Docker ignores CONTAINER_HOST, so
+                // setting both is safe and covers every supported provider.
+                env.entry("DOCKER_HOST".into())
+                    .or_insert_with(|| format!("unix://{socket}"));
+                env.entry("CONTAINER_HOST".into())
+                    .or_insert_with(|| format!("unix://{socket}"));
+            }
+        }
+        env
+    }
+
+    /// Environment for runtime CLI commands such as `image load`.
+    pub fn cli_environment(&self) -> HashMap<String, String> {
+        self.runtime_environment()
+    }
+
+    /// Environment inherited by compose commands. For Podman, socket URLs are
+    /// derived from the configured socket unless explicitly supplied. This
+    /// covers Docker-compatible providers (`docker compose`, `docker-compose`)
+    /// as well as Podman's own CLI/provider path, including host-side
+    /// auto-detection falling back to a Docker-compatible provider.
+    pub fn compose_environment(&self) -> HashMap<String, String> {
+        self.runtime_environment()
+    }
+
+    pub fn runtime_systemd_dependency(&self) -> Option<String> {
+        if let Some(dep) = &self.runtime.systemd_dependency {
+            return (!dep.is_empty()).then(|| dep.clone());
+        }
+        match (self.runtime.engine, self.runtime.mode) {
+            (RuntimeEngine::Docker, _) => Some("docker.service".into()),
+            (RuntimeEngine::Podman, RuntimeMode::Rootful) => Some("podman.socket".into()),
+            // A rootless user socket is managed by the user's systemd
+            // instance, not a fixed system unit. Users can set
+            // runtime.systemd_dependency explicitly when one is desired.
+            (RuntimeEngine::Podman, RuntimeMode::Rootless) => None,
+        }
+    }
+
+    pub fn runtime_unit_user(&self) -> Option<String> {
+        if let Some(u) = &self.runtime.unit_user {
+            return (!u.is_empty()).then(|| u.clone());
+        }
+        match (self.runtime.engine, self.runtime.mode) {
+            (RuntimeEngine::Podman, RuntimeMode::Rootless) => self.runtime.user.clone(),
+            _ => Some("root".into()),
+        }
+    }
+
+    pub fn runtime_unit_group(&self) -> Option<String> {
+        if let Some(g) = &self.runtime.unit_group {
+            return (!g.is_empty()).then(|| g.clone());
+        }
+        match self.runtime.engine {
+            // Historical Docker behavior; the group is not needed by the
+            // root-running unit but remains for backward compatibility.
+            RuntimeEngine::Docker => Some("docker".into()),
+            // Podman hosts commonly have no docker group.
+            RuntimeEngine::Podman => None,
         }
     }
 }
@@ -1155,6 +1352,9 @@ pub struct CommandDefinition {
     pub program: String,
     #[serde(default)]
     pub args: Vec<CommandArg>,
+    /// Environment applied to this command (inherited by children).
+    #[serde(default)]
+    pub env: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1199,6 +1399,15 @@ pub struct ServiceMeta {
     pub backup: Option<ServiceBackupConfig>,
     #[serde(default)]
     pub monitoring: Option<ServiceMonitoringConfig>,
+    /// Rootless Podman only: OS user whose socket/storage this service's
+    /// containers belong to. Must be `runtime.user` or an entry in
+    /// `runtime.users`; ignored for other runtime modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_user: Option<String>,
+    /// Rootless Podman only: explicit API socket override for this
+    /// service's runtime user. Absolute path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_socket: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1386,6 +1595,96 @@ pub fn validate_config(cfg: &AppConfig) -> Result<()> {
         {
             anyhow::bail!("invalid gitops target path '{p}'");
         }
+    }
+    if cfg.runtime.mode == RuntimeMode::Rootless {
+        if cfg.runtime.user.as_deref().unwrap_or("").is_empty() {
+            anyhow::bail!("runtime.mode=rootless requires runtime.user");
+        }
+        if cfg.runtime.socket.as_deref().unwrap_or("").is_empty() {
+            anyhow::bail!(
+                "runtime.mode=rootless requires runtime.socket (for example /run/user/<uid>/podman/podman.sock)"
+            );
+        }
+        // Rootless operation is mediated by the user's Docker-compatible
+        // API socket. A Podman CLI provider would address rootful storage
+        // when invoked by the root agent and bypass the configured socket.
+        let argv = cfg.runtime_compose_command();
+        let provider = argv
+            .first()
+            .map(|s| s.rsplit('/').next().unwrap_or(s).to_ascii_lowercase())
+            .unwrap_or_default();
+        if !provider.contains("docker") {
+            anyhow::bail!(
+                "runtime.mode=rootless requires a Docker-compatible compose provider (docker-compose/docker compose), not '{provider}'"
+            );
+        }
+        let cli_argv = cfg.runtime_cli_command();
+        let cli_provider = cli_argv
+            .first()
+            .map(|s| s.rsplit('/').next().unwrap_or(s).to_ascii_lowercase())
+            .unwrap_or_default();
+        if !cli_provider.contains("docker") {
+            anyhow::bail!(
+                "runtime.mode=rootless requires a Docker-compatible cli_command (docker), not '{cli_provider}'"
+            );
+        }
+        if let Some(unit_user) = &cfg.runtime.unit_user {
+            if unit_user != cfg.runtime.user.as_deref().unwrap_or("") {
+                anyhow::bail!(
+                    "runtime.mode=rootless requires unit_user to match runtime.user ('{}')",
+                    cfg.runtime.user.as_deref().unwrap_or("")
+                );
+            }
+        }
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for u in &cfg.runtime.users {
+            let name = u.user.trim();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                || name == "."
+                || name == ".."
+            {
+                anyhow::bail!("invalid runtime.users entry '{name}'");
+            }
+            if !seen.insert(name.to_string()) {
+                anyhow::bail!("duplicate runtime.users entry '{name}'");
+            }
+            if let Some(s) = &u.socket {
+                if !s.starts_with('/') {
+                    anyhow::bail!("runtime.users['{name}'].socket must be an absolute path");
+                }
+            }
+        }
+        if cfg
+            .runtime
+            .users
+            .iter()
+            .any(|u| Some(u.user.as_str()) == cfg.runtime.user.as_deref())
+        {
+            anyhow::bail!("runtime.users must not repeat runtime.user");
+        }
+    }
+    if cfg
+        .runtime
+        .compose_command
+        .as_ref()
+        .map(|c| c.is_empty())
+        .unwrap_or(false)
+    {
+        anyhow::bail!("runtime.compose_command must not be empty");
+    }
+    if cfg
+        .runtime
+        .cli_command
+        .as_ref()
+        .map(|c| c.is_empty())
+        .unwrap_or(false)
+    {
+        anyhow::bail!("runtime.cli_command must not be empty");
     }
     Ok(())
 }
@@ -1799,5 +2098,128 @@ mod redact_tests {
         // the file on disk is untouched (real secrets intact)
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("ghp_secret"));
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    #[test]
+    fn docker_defaults_remain_backward_compatible() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.runtime_socket(), "/var/run/docker.sock");
+        assert_eq!(cfg.runtime_compose_command(), vec!["docker", "compose"]);
+        assert_eq!(cfg.runtime_cli_command(), vec!["docker"]);
+        assert_eq!(
+            cfg.runtime_systemd_dependency().as_deref(),
+            Some("docker.service")
+        );
+        assert_eq!(cfg.runtime_unit_group().as_deref(), Some("docker"));
+    }
+
+    #[test]
+    fn rootful_podman_defaults() {
+        let mut cfg = AppConfig::default();
+        cfg.runtime.engine = RuntimeEngine::Podman;
+        assert_eq!(cfg.runtime_socket(), "/run/podman/podman.sock");
+        assert_eq!(cfg.runtime_compose_command(), vec!["podman", "compose"]);
+        assert_eq!(cfg.runtime_cli_command(), vec!["podman"]);
+        assert_eq!(
+            cfg.runtime_systemd_dependency().as_deref(),
+            Some("podman.socket")
+        );
+        assert_eq!(cfg.runtime_unit_group(), None);
+    }
+
+    #[test]
+    fn rootless_requires_explicit_socket_user_and_docker_provider() {
+        let mut cfg = AppConfig::default();
+        cfg.runtime.engine = RuntimeEngine::Podman;
+        cfg.runtime.mode = RuntimeMode::Rootless;
+        assert!(validate_config(&cfg).is_err());
+
+        cfg.runtime.user = Some("podmanuser".into());
+        cfg.runtime.socket = Some("/run/user/1000/podman/podman.sock".into());
+        assert!(validate_config(&cfg).is_ok());
+        assert_eq!(cfg.runtime_compose_command(), vec!["docker-compose"]);
+        assert_eq!(cfg.runtime_cli_command(), vec!["docker"]);
+        assert_eq!(cfg.runtime_systemd_dependency(), None);
+        assert_eq!(cfg.runtime_unit_user().as_deref(), Some("podmanuser"));
+        assert_eq!(
+            cfg.compose_environment()
+                .get("DOCKER_HOST")
+                .map(String::as_str),
+            Some("unix:///run/user/1000/podman/podman.sock")
+        );
+        assert_eq!(
+            cfg.compose_environment()
+                .get("CONTAINER_HOST")
+                .map(String::as_str),
+            Some("unix:///run/user/1000/podman/podman.sock")
+        );
+        assert_eq!(
+            cfg.cli_environment().get("DOCKER_HOST").map(String::as_str),
+            Some("unix:///run/user/1000/podman/podman.sock")
+        );
+
+        cfg.runtime.compose_command = Some(vec!["podman-compose".into()]);
+        assert!(validate_config(&cfg).is_err());
+        cfg.runtime.compose_command = Some(vec!["docker-compose".into()]);
+
+        cfg.runtime.cli_command = Some(vec!["podman".into()]);
+        assert!(validate_config(&cfg).is_err());
+        cfg.runtime.cli_command = None;
+
+        cfg.runtime.unit_user = Some("root".into());
+        assert!(validate_config(&cfg).is_err());
+        cfg.runtime.unit_user = Some("podmanuser".into());
+        assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn runtime_users_allowlist_validation() {
+        let mut cfg = AppConfig::default();
+        cfg.runtime.engine = RuntimeEngine::Podman;
+        cfg.runtime.mode = RuntimeMode::Rootless;
+        cfg.runtime.user = Some("alice".into());
+        cfg.runtime.socket = Some("/run/user/1000/podman/podman.sock".into());
+        cfg.runtime.compose_command = Some(vec!["docker-compose".into()]);
+        cfg.runtime.unit_user = Some("alice".into());
+        cfg.runtime.users = vec![
+            RuntimeUserConfig {
+                user: "bob".into(),
+                socket: None,
+            },
+            RuntimeUserConfig {
+                user: "carol".into(),
+                socket: Some("/run/custom/c.sock".into()),
+            },
+        ];
+        assert!(validate_config(&cfg).is_ok());
+
+        // duplicate entries rejected
+        let mut bad = cfg.clone();
+        bad.runtime.users.push(RuntimeUserConfig {
+            user: "bob".into(),
+            socket: None,
+        });
+        assert!(validate_config(&bad).is_err());
+
+        // repeating runtime.user rejected
+        let mut bad = cfg.clone();
+        bad.runtime.users.push(RuntimeUserConfig {
+            user: "alice".into(),
+            socket: None,
+        });
+        assert!(validate_config(&bad).is_err());
+
+        // unsafe names / relative sockets rejected
+        let mut bad = cfg.clone();
+        bad.runtime.users[0].user = "bad/name".into();
+        assert!(validate_config(&bad).is_err());
+        let mut bad = cfg.clone();
+        bad.runtime.users[1].socket = Some("relative.sock".into());
+        assert!(validate_config(&bad).is_err());
     }
 }

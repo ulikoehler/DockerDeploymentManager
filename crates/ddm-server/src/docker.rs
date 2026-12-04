@@ -5,7 +5,7 @@ use bollard::Docker;
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A docker container belonging to a compose project.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -105,6 +105,46 @@ impl BollardDocker {
         };
         Ok(Self { docker })
     }
+
+    /// Ping the socket and inspect `/version`. This is intentionally
+    /// best-effort metadata: endpoint-specific compatibility is verified by
+    /// the operations themselves.
+    pub async fn probe(&self) -> Result<RuntimeProbe> {
+        self.docker.ping().await?;
+        let v = self.docker.version().await?;
+        let components = v.components.as_deref().unwrap_or(&[]);
+        let engine = if components
+            .iter()
+            .any(|c| c.name.to_ascii_lowercase().contains("podman"))
+        {
+            "podman".to_string()
+        } else if components.iter().any(|c| {
+            let name = c.name.to_ascii_lowercase();
+            name == "engine" || name.contains("docker")
+        }) {
+            "docker".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        Ok(RuntimeProbe {
+            engine,
+            version: v.version,
+            api_version: v.api_version,
+            min_api_version: v.min_api_version,
+        })
+    }
+}
+
+/// Result of probing a container runtime socket. Podman implements the
+/// Docker-compatible endpoint, so the same client can serve both engines;
+/// probing lets startup report which backend is actually present.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RuntimeProbe {
+    /// Best-effort engine label: "podman", "docker", or "unknown".
+    pub engine: String,
+    pub version: Option<String>,
+    pub api_version: Option<String>,
+    pub min_api_version: Option<String>,
 }
 
 fn map_container(c: bollard::models::ContainerSummary) -> ContainerInfo {
@@ -325,19 +365,6 @@ impl DockerApi for BollardDocker {
 }
 
 // ---------------------------------------------------------------------------
-// Compose CLI wrapper (runs in-container; talks to the mounted socket)
-// ---------------------------------------------------------------------------
-
-/// Build argv for `docker compose -f <file> <args...>` in a service dir.
-pub fn compose_argv(compose_cmd: &[String], args: &[&str]) -> (String, Vec<String>) {
-    let mut it = compose_cmd.iter();
-    let program = it.next().cloned().unwrap_or_else(|| "docker".into());
-    let mut a: Vec<String> = it.cloned().collect();
-    a.extend(args.iter().map(|s| s.to_string()));
-    (program, a)
-}
-
-// ---------------------------------------------------------------------------
 // Mock for tests
 // ---------------------------------------------------------------------------
 
@@ -419,5 +446,295 @@ impl DockerApi for MockDocker {
 
     async fn volume_info(&self, _name: &str) -> Result<Option<VolumeInfo>> {
         Ok(None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-socket router (rootless Podman per-service users)
+// ---------------------------------------------------------------------------
+
+/// `DockerApi` that multiplexes several runtime sockets. Client 0 is the
+/// primary (default `runtime.socket`); additional clients are keyed by
+/// rootless user name. Project-scoped calls route through the owning
+/// service's `meta.yaml: runtime_user`; id-scoped calls resolve the owning
+/// socket by probing and are cached.
+pub struct RoutedDocker {
+    /// (user key, client); index 0 is the primary/default socket.
+    clients: Vec<(String, Arc<dyn DockerApi>)>,
+    services_root: std::path::PathBuf,
+    /// container id -> clients index
+    owners: Mutex<HashMap<String, usize>>,
+    /// exec id -> clients index
+    exec_owners: Mutex<HashMap<String, usize>>,
+}
+
+impl RoutedDocker {
+    pub fn new(
+        primary: Arc<dyn DockerApi>,
+        primary_user: &str,
+        extra: Vec<(String, Arc<dyn DockerApi>)>,
+        services_root: std::path::PathBuf,
+    ) -> Self {
+        let mut clients = vec![(primary_user.to_string(), primary)];
+        clients.extend(extra);
+        Self {
+            clients,
+            services_root,
+            owners: Mutex::new(HashMap::new()),
+            exec_owners: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `meta.yaml: runtime_user` for `project` (project == service dir name
+    /// in DDM's model). `None` when absent/unreadable — callers then use the
+    /// primary socket, matching single-user behavior.
+    fn project_user(&self, project: &str) -> Option<String> {
+        let meta_path = self.services_root.join(project).join("meta.yaml");
+        let text = std::fs::read_to_string(meta_path).ok()?;
+        let meta: crate::config::ServiceMeta = serde_yaml::from_str(&text).ok()?;
+        meta.runtime_user
+    }
+
+    fn client_for_project(&self, project: &str) -> Result<usize> {
+        match self.project_user(project) {
+            Some(user) => self
+                .clients
+                .iter()
+                .position(|(u, _)| u == &user)
+                .ok_or_else(|| anyhow::anyhow!("no runtime client configured for user '{user}'")),
+            None => Ok(0),
+        }
+    }
+
+    /// Index of the client owning container `id`: cache, else probe each
+    /// client's `container_project` (Ok(Some) = definite owner, Ok(None) =
+    /// exists-but-unlabeled weak candidate, Err = absent). Falls back to
+    /// primary so the real call surfaces the natural not-found error.
+    async fn container_owner(&self, id: &str) -> Result<usize> {
+        if let Some(&idx) = self.owners.lock().unwrap().get(id) {
+            return Ok(idx);
+        }
+        let mut weak: Option<usize> = None;
+        let mut last_err = None;
+        for (i, (_, client)) in self.clients.iter().enumerate() {
+            match client.container_project(id).await {
+                Ok(Some(_)) => {
+                    self.owners.lock().unwrap().insert(id.to_string(), i);
+                    return Ok(i);
+                }
+                Ok(None) => {
+                    if weak.is_none() {
+                        weak = Some(i);
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        match weak {
+            Some(i) => {
+                self.owners.lock().unwrap().insert(id.to_string(), i);
+                Ok(i)
+            }
+            None => Err(last_err.unwrap_or_else(|| {
+                anyhow::anyhow!("container '{id}' not found on any runtime socket")
+            })),
+        }
+    }
+}
+
+#[async_trait]
+impl DockerApi for RoutedDocker {
+    async fn project_containers(&self, project: &str) -> Result<Vec<ContainerInfo>> {
+        let idx = self.client_for_project(project)?;
+        self.clients[idx].1.project_containers(project).await
+    }
+
+    async fn project_volumes(&self, project: &str) -> Result<Vec<String>> {
+        let idx = self.client_for_project(project)?;
+        self.clients[idx].1.project_volumes(project).await
+    }
+
+    async fn container_health(&self, id: &str) -> Result<Option<String>> {
+        let idx = self.container_owner(id).await?;
+        self.clients[idx].1.container_health(id).await
+    }
+
+    async fn logs(
+        &self,
+        id: &str,
+        tail: usize,
+        since: Option<i64>,
+        follow: bool,
+    ) -> Result<LogStream> {
+        let idx = self.container_owner(id).await?;
+        self.clients[idx].1.logs(id, tail, since, follow).await
+    }
+
+    async fn exec_stream(&self, id: &str, cmd: &[String]) -> Result<(LogStream, String)> {
+        let idx = self.container_owner(id).await?;
+        let (stream, exec_id) = self.clients[idx].1.exec_stream(id, cmd).await?;
+        self.exec_owners
+            .lock()
+            .unwrap()
+            .insert(exec_id.clone(), idx);
+        Ok((stream, exec_id))
+    }
+
+    async fn exec_exit_code(&self, exec_id: &str) -> Result<i64> {
+        let cached = self.exec_owners.lock().unwrap().get(exec_id).copied();
+        if let Some(idx) = cached {
+            return self.clients[idx].1.exec_exit_code(exec_id).await;
+        }
+        // Uncached exec id: try each daemon; wrong ones error quickly.
+        let mut last_err = None;
+        for (i, (_, client)) in self.clients.iter().enumerate() {
+            match client.exec_exit_code(exec_id).await {
+                Ok(code) => {
+                    self.exec_owners
+                        .lock()
+                        .unwrap()
+                        .insert(exec_id.to_string(), i);
+                    return Ok(code);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("exec '{exec_id}' not found")))
+    }
+
+    async fn container_project(&self, id: &str) -> Result<Option<String>> {
+        let idx = self.container_owner(id).await?;
+        self.clients[idx].1.container_project(id).await
+    }
+
+    async fn container_archive(&self, id: &str, path: &str) -> Result<ArchiveStream> {
+        let idx = self.container_owner(id).await?;
+        self.clients[idx].1.container_archive(id, path).await
+    }
+
+    async fn container_extract(&self, id: &str, path: &str, tar: ArchiveStream) -> Result<()> {
+        let idx = self.container_owner(id).await?;
+        self.clients[idx].1.container_extract(id, path, tar).await
+    }
+
+    async fn volume_info(&self, name: &str) -> Result<Option<VolumeInfo>> {
+        // A volume lives on exactly one daemon; first hit wins. Ok(None)
+        // means "daemon reachable, volume absent" — keep looking.
+        let mut saw_none = false;
+        let mut last_err = None;
+        for (_, client) in &self.clients {
+            match client.volume_info(name).await {
+                Ok(Some(info)) => return Ok(Some(info)),
+                Ok(None) => saw_none = true,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if saw_none {
+            return Ok(None);
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("volume '{name}' lookup failed")))
+    }
+}
+
+#[cfg(test)]
+mod routed_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn mock_docker(id: &str, project: &str, log: &str, health: Option<&str>) -> Arc<MockDocker> {
+        let m = Arc::new(MockDocker::default());
+        m.containers.lock().unwrap().push(ContainerInfo {
+            id: id.into(),
+            name: format!("{id}-name"),
+            service: "svc".into(),
+            state: "running".into(),
+            status: "Up".into(),
+            health: None,
+        });
+        m.projects.lock().unwrap().insert(id.into(), project.into());
+        m.log_lines.lock().unwrap().push(LogLine {
+            text: log.into(),
+            stream: "stdout".into(),
+        });
+        if let Some(h) = health {
+            m.health.lock().unwrap().insert(id.into(), Some(h.into()));
+        }
+        *m.exec_exit.lock().unwrap() = 7;
+        m
+    }
+
+    fn router(tmp: &std::path::Path) -> RoutedDocker {
+        let primary = mock_docker("c1", "svc-a", "primary-log", Some("healthy"));
+        let secondary = mock_docker("c2", "svc-b", "secondary-log", Some("unhealthy"));
+        *secondary.exec_exit.lock().unwrap() = 3;
+        std::fs::create_dir_all(tmp.join("svc-b")).unwrap();
+        std::fs::write(tmp.join("svc-b/meta.yaml"), "runtime_user: bob\n").unwrap();
+        RoutedDocker::new(
+            primary,
+            "alice",
+            vec![("bob".into(), secondary)],
+            tmp.to_path_buf(),
+        )
+    }
+
+    #[tokio::test]
+    async fn project_containers_routes_by_meta_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = router(tmp.path());
+        // svc-b meta → bob's socket; svc-a has no meta → primary
+        let b = r.project_containers("svc-b").await.unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].id, "c2");
+        let a = r.project_containers("svc-a").await.unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].id, "c1");
+    }
+
+    #[tokio::test]
+    async fn container_ops_probe_and_cache_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = router(tmp.path());
+        // c2 lives on bob's mock → unhealthy there
+        assert_eq!(
+            r.container_health("c2").await.unwrap().as_deref(),
+            Some("unhealthy")
+        );
+        assert_eq!(
+            r.container_health("c1").await.unwrap().as_deref(),
+            Some("healthy")
+        );
+        assert_eq!(
+            r.container_project("c2").await.unwrap().as_deref(),
+            Some("svc-b")
+        );
+        // logs stream comes from the owning mock
+        use futures::StreamExt;
+        let mut s = r.logs("c2", 10, None, false).await.unwrap();
+        let line = s.next().await.unwrap().unwrap();
+        assert_eq!(line.text, "secondary-log");
+        // exec id → owning daemon's exit code
+        let (_s, exec_id) = r
+            .exec_stream("c2", &["echo".into(), "hi".into()])
+            .await
+            .unwrap();
+        assert_eq!(r.exec_exit_code(&exec_id).await.unwrap(), 3);
+        let (_s, exec_id) = r
+            .exec_stream("c1", &["echo".into(), "hi".into()])
+            .await
+            .unwrap();
+        assert_eq!(r.exec_exit_code(&exec_id).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn unknown_project_user_errors_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = router(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("svc-c")).unwrap();
+        std::fs::write(
+            tmp.path().join("svc-c/meta.yaml"),
+            "runtime_user: mallory\n",
+        )
+        .unwrap();
+        assert!(r.project_containers("svc-c").await.is_err());
     }
 }

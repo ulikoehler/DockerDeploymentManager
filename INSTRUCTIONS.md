@@ -1,7 +1,7 @@
 # DDM — Agent Instructions
 
-Docker Deployment Manager (ddm) is a self-hosting manager for docker-compose
-deployments on a single host. It is exposed to agents over an MCP endpoint
+Docker Deployment Manager (ddm) is a self-hosting manager for
+container-compose deployments (Docker or Podman) on a single host. It is exposed to agents over an MCP endpoint
 (`/mcp`) and a REST API, both authenticated with a JWT bearer token.
 
 This document describes every service surface ddm exposes, what it is for,
@@ -26,7 +26,7 @@ MCP-connected agents; keep it in sync with `crates/ddm-server/src/mcp.rs`.
   `name`-taking tools refer to that name.
 - **Compose policy**: all compose writes are validated against a security
   policy (`strict` by default). Host networking, privileged containers,
-  docker-socket mounts etc. are denied unless the deployment configures a
+  container-runtime socket mounts etc. are denied unless the deployment configures a
   permissive `policy_floor`/`unrestricted` policy. Check
   `effective_policy` before authoring compose files that need them.
 
@@ -297,7 +297,7 @@ interval polling; optional push-back of local changes.
 ### 10. OCI registry
 
 DDM embeds a minimal OCI registry at `/v2/` — `docker push` images
-straight to it; manifests are imported into the local docker daemon.
+straight to it; manifests are imported into the local container runtime.
 Auth is the standard docker token dance against DDM credentials;
 writes need the `push_images` feature (or admin). Configure the daemon
 with `ddm-server:5000` (or your listen address) as an insecure registry.

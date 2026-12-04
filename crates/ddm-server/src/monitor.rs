@@ -579,10 +579,10 @@ impl Monitor {
                         Err(e) => format!("restart failed: {e:#}"),
                     }
                 } else {
-                    compose_action(cfg, service, "restart").await
+                    compose_action(cfg, &self.host, service, "restart").await
                 }
             }
-            AutoAction::Stop { .. } => compose_action(cfg, service, "stop").await,
+            AutoAction::Stop { .. } => compose_action(cfg, &self.host, service, "stop").await,
             AutoAction::ExecCommand {
                 section_index,
                 item_index,
@@ -783,9 +783,19 @@ fn fxhash(s: &str) -> u64 {
 }
 
 /// Run a compose action (restart/stop) in-container against a service dir.
-async fn compose_action(cfg: &AppConfig, service: &str, action: &str) -> String {
-    use crate::docker::compose_argv;
-    let (prog, mut args) = compose_argv(&cfg.docker.compose_command, &[]);
+/// Rootless per-service users get their socket via DOCKER_HOST.
+async fn compose_action(
+    cfg: &AppConfig,
+    host: &Arc<dyn HostExec>,
+    service: &str,
+    action: &str,
+) -> String {
+    let compose_cmd = crate::runtime::compose_command(cfg);
+    let prog = compose_cmd
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "docker".into());
+    let mut args = compose_cmd.iter().skip(1).cloned().collect::<Vec<_>>();
     args.push("-f".into());
     let dir = std::path::Path::new(&cfg.paths.services_root).join(service);
     let compose = crate::services::find_compose_file(&dir, &cfg.paths.compose_file)
@@ -793,9 +803,17 @@ async fn compose_action(cfg: &AppConfig, service: &str, action: &str) -> String 
         .unwrap_or_else(|| "docker-compose.yml".into());
     args.push(compose);
     args.push(action.to_string());
+    let env = match crate::services::get_service(cfg, service) {
+        Ok(svc) => match crate::runtime::service_compose_env(cfg, host, &svc.meta).await {
+            Ok(e) => e,
+            Err(e) => return format!("compose {action} env failed: {e:#}"),
+        },
+        Err(_) => crate::runtime::compose_environment(cfg),
+    };
     match tokio::process::Command::new(&prog)
         .args(&args)
         .current_dir(&dir)
+        .envs(env)
         .output()
         .await
     {

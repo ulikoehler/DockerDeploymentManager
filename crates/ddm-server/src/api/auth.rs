@@ -262,9 +262,7 @@ pub async fn token_login(
 ) -> Result<Json<crate::auth::SuccessResponse<LoginResponse>>, Response> {
     let v = state
         .agent
-        .crypto(crate::agent::proto::CryptoOp::TokenLogin {
-            token: req.token,
-        })
+        .crypto(crate::agent::proto::CryptoOp::TokenLogin { token: req.token })
         .await
         .map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
     Ok(ok(LoginResponse {

@@ -181,9 +181,11 @@ impl ExecVerb {
             container,
         };
         match self {
-            ExecVerb::Compose { service, op } => {
-                m("compose", format!("docker compose {} ({service})", op.as_str()), None)
-            }
+            ExecVerb::Compose { service, op } => m(
+                "compose",
+                format!("compose {} ({service})", op.as_str()),
+                None,
+            ),
             ExecVerb::SectionItem {
                 section,
                 item,
@@ -203,17 +205,16 @@ impl ExecVerb {
                 }
                 m("command", d, None)
             }
-            ExecVerb::SystemdCommand {
-                target,
-                command_id,
-            } => m(
+            ExecVerb::SystemdCommand { target, command_id } => m(
                 "systemd",
                 format!("systemd command {command_id} on {}", target.describe()),
                 None,
             ),
-            ExecVerb::SystemdRestart { target } => {
-                m("systemd", format!("systemd restart {}", target.describe()), None)
-            }
+            ExecVerb::SystemdRestart { target } => m(
+                "systemd",
+                format!("systemd restart {}", target.describe()),
+                None,
+            ),
             ExecVerb::UnitRegen {
                 service,
                 enable,
@@ -242,7 +243,10 @@ impl ExecVerb {
                 "git",
                 format!(
                     "git clone {url} → {service}:{path}{}",
-                    branch.as_ref().map(|b| format!(" @{b}")).unwrap_or_default()
+                    branch
+                        .as_ref()
+                        .map(|b| format!(" @{b}"))
+                        .unwrap_or_default()
                 ),
                 None,
             ),
@@ -255,11 +259,16 @@ impl ExecVerb {
                 "git",
                 format!(
                     "git {op} ({service}:{path}){}",
-                    git_ref.as_ref().map(|r| format!(" @{r}")).unwrap_or_default()
+                    git_ref
+                        .as_ref()
+                        .map(|r| format!(" @{r}"))
+                        .unwrap_or_default()
                 ),
                 None,
             ),
-            ExecVerb::BackupRun { service } => m("backup", format!("restic backup ({service})"), None),
+            ExecVerb::BackupRun { service } => {
+                m("backup", format!("restic backup ({service})"), None)
+            }
             ExecVerb::BackupForget { service } => {
                 m("backup", format!("restic forget+prune ({service})"), None)
             }
@@ -295,12 +304,12 @@ impl ExecVerb {
                 format!("container logs {id} (tail {tail}, since {since:?}, follow {follow})"),
                 Some(id.clone()),
             ),
-            ExecVerb::ContainerExec { container, command } => m(
-                "container_exec",
-                command.join(" "),
-                Some(container.clone()),
-            ),
-            ExecVerb::ImageLoad { path } => m("registry", format!("docker load {path}"), None),
+            ExecVerb::ContainerExec { container, command } => {
+                m("container_exec", command.join(" "), Some(container.clone()))
+            }
+            ExecVerb::ImageLoad { path } => {
+                m("registry", format!("runtime image load {path}"), None)
+            }
         }
     }
 }
@@ -672,7 +681,8 @@ pub enum AgentRequest {
         op: CryptoOp,
     },
     Call {
-        verb: SyncVerb,
+        // Boxed: SyncVerb is large and this enum is cloned per request.
+        verb: Box<SyncVerb>,
         token: String,
     },
     /// Subscribe to monitor events — streams `EventMessage` lines.
@@ -708,6 +718,9 @@ pub enum AgentRequest {
         len: u64,
         token: String,
     },
+    /// Non-secret container-runtime capability summary. No token is
+    /// required: the response omits socket paths and other host details.
+    RuntimeStatus,
     /// Stream a file or tar(.gz) archive out of a container path or
     /// volume. Same wire shape as `FileGet` — the payload is a regular
     /// file or archive produced agent-side.

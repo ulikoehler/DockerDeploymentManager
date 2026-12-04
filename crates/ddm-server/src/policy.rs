@@ -55,10 +55,33 @@ fn validate_compose(compose_yaml: &str, policy: &ComposePolicy) -> Vec<PolicyVio
 /// like `docker compose` does at runtime — before matching
 /// `allowed_bind_sources`. Pass `None` when the location is unknown
 /// (relative sources then fail the allowlist globs).
+#[cfg(test)]
 pub fn validate_compose_in(
     compose_yaml: &str,
     policy: &ComposePolicy,
     base_dir: Option<&Path>,
+) -> Vec<PolicyViolation> {
+    validate_compose_impl(compose_yaml, policy, base_dir, &[])
+}
+
+/// Validate compose while additionally denying the configured runtime API
+/// socket. Standard Docker/Podman socket names are denied whenever the
+/// policy's `deny_docker_socket` flag is set; this argument covers custom
+/// socket locations supplied by `runtime.socket`.
+pub fn validate_compose_in_runtime(
+    compose_yaml: &str,
+    policy: &ComposePolicy,
+    base_dir: Option<&Path>,
+    extra_denied_sources: &[String],
+) -> Vec<PolicyViolation> {
+    validate_compose_impl(compose_yaml, policy, base_dir, extra_denied_sources)
+}
+
+fn validate_compose_impl(
+    compose_yaml: &str,
+    policy: &ComposePolicy,
+    base_dir: Option<&Path>,
+    extra_denied_sources: &[String],
 ) -> Vec<PolicyViolation> {
     let doc: Value = match serde_yaml::from_str(compose_yaml) {
         Ok(v) => v,
@@ -116,7 +139,15 @@ pub fn validate_compose_in(
             continue;
         };
 
-        check_service(&name, &base, smap, policy, base_dir, &mut out);
+        check_service(
+            &name,
+            &base,
+            smap,
+            policy,
+            base_dir,
+            extra_denied_sources,
+            &mut out,
+        );
     }
     out
 }
@@ -127,6 +158,7 @@ fn check_service(
     smap: &serde_yaml::Mapping,
     policy: &ComposePolicy,
     base_dir: Option<&Path>,
+    extra_denied_sources: &[String],
     out: &mut Vec<PolicyViolation>,
 ) {
     let get = |k: &str| smap.get(Value::String(k.to_string()));
@@ -300,7 +332,7 @@ fn check_service(
     if let Some(vols) = get("volumes").and_then(|v| v.as_sequence()) {
         for (i, v) in vols.iter().enumerate() {
             let path = format!("{base}.volumes[{i}]");
-            check_volume(&path, name, v, policy, base_dir, out);
+            check_volume(&path, name, v, policy, base_dir, extra_denied_sources, out);
         }
     }
 
@@ -398,6 +430,7 @@ fn check_volume(
     v: &Value,
     policy: &ComposePolicy,
     base_dir: Option<&Path>,
+    extra_denied_sources: &[String],
     out: &mut Vec<PolicyViolation>,
 ) {
     let (is_bind, source, target) = match v {
@@ -435,13 +468,22 @@ fn check_volume(
             "mounting .restic_password into a container is forbidden",
         ));
     }
-    if policy.deny_docker_socket && (src == "/var/run/docker.sock" || src.ends_with("/docker.sock"))
-    {
-        out.push(PolicyViolation::new(
-            path,
-            "deny_docker_socket",
-            "mounting the docker socket is not allowed",
-        ));
+    if policy.deny_docker_socket {
+        let matched = bind_match_source(&src, base_dir);
+        let standard_socket = src == "/var/run/docker.sock"
+            || src.ends_with("/docker.sock")
+            || src == "/run/podman/podman.sock"
+            || src.ends_with("/podman.sock");
+        let configured_socket = extra_denied_sources
+            .iter()
+            .any(|denied| denied == &src || denied == &matched);
+        if standard_socket || configured_socket {
+            out.push(PolicyViolation::new(
+                path,
+                "deny_docker_socket",
+                "mounting the container runtime socket is not allowed",
+            ));
+        }
     }
     if src.contains("..") {
         out.push(PolicyViolation::new(
@@ -926,5 +968,26 @@ services:
     fn non_mapping_service_flagged() {
         let y = "services:\n  x: privileged\n";
         assert!(has(y, "shape"));
+    }
+
+    #[test]
+    fn podman_and_configured_sockets_denied() {
+        let y = "services:\n  x:\n    image: a\n    volumes:\n      - /run/user/1000/podman/podman.sock:/run/podman.sock\n";
+        assert!(validate_compose_in(y, &policy(), None)
+            .iter()
+            .any(|v| v.rule == "deny_docker_socket"));
+
+        let custom = "/run/custom/container-api.sock";
+        let y2 =
+            format!("services:\n  x:\n    image: a\n    volumes:\n      - {custom}:{custom}\n");
+        let denied = vec![custom.to_string()];
+        assert!(
+            validate_compose_in_runtime(y2.as_str(), &policy(), None, &denied)
+                .iter()
+                .any(|v| v.rule == "deny_docker_socket")
+        );
+        assert!(!validate_compose_in(y2.as_str(), &policy(), None)
+            .iter()
+            .any(|v| v.rule == "deny_docker_socket"));
     }
 }

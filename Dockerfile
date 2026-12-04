@@ -22,7 +22,7 @@ COPY --from=backend /app/target/release/ddm-server /ddm-server
 # ---- runtime ----
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates docker-cli docker-compose util-linux curl git \
+      ca-certificates docker-cli docker-compose podman util-linux curl git \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=backend /app/target/release/ddm-server /usr/local/bin/ddm-server
 COPY --from=web /app/dist /opt/ddm/web

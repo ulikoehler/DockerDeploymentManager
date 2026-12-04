@@ -476,9 +476,11 @@ async fn spawn_and_stream(
     cmd.args(args)
         .current_dir(work_dir)
         .env("TERM", "xterm-256color")
-        .env("PYTHONUNBUFFERED", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("PYTHONUNBUFFERED", "1");
+    for (k, v) in &cmd_def.env {
+        cmd.env(k, v);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     if let Some(pid) = child.id() {
         register_child(execution_id, pid);
@@ -566,6 +568,7 @@ pub fn shell_item(title: &str, script: &str, work_dir: &str) -> CommandItem {
                     value: script.to_string(),
                 },
             ],
+            env: HashMap::new(),
         }],
         required_role: None,
         on_host: false,
@@ -617,6 +620,7 @@ pub fn host_shell_item(
                 .into_iter()
                 .map(|v| CommandArg::Value { value: v })
                 .collect(),
+            env: HashMap::new(),
         }],
         required_role: None,
         on_host: true,

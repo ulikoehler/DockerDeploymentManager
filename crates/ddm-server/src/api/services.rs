@@ -59,9 +59,7 @@ pub(crate) async fn require_service_files_read(
     let cfg = state.config.get().await;
     if can_access_service(&user.user, name, cfg.security.default_access) {
         drop(cfg);
-        return require_service_access(state, user, name)
-            .await
-            .map(Some);
+        return require_service_access(state, user, name).await.map(Some);
     }
     let flagged = user
         .claims
@@ -354,8 +352,14 @@ pub async fn create(
     // policy validation against caller's policy; relative bind sources
     // resolve against the prospective service dir
     let create_base = FsPath::new(&cfg.paths.services_root).join(&req.name);
+    let denied_sources = crate::runtime::denied_socket_sources(&cfg);
     if let Some(pol) = caller_policy(&state, &user).await {
-        let v = policy::validate_compose_in(&compose_text, &pol, Some(&create_base));
+        let v = policy::validate_compose_in_runtime(
+            &compose_text,
+            &pol,
+            Some(&create_base),
+            &denied_sources,
+        );
         if !v.is_empty() {
             state.audit.record(
                 &user.user.name,
@@ -467,19 +471,20 @@ pub async fn get_compose(
         )
         .await
         .map_err(|e| internal(e.to_string()))?;
+    let cfg = state.config.get().await;
+    let denied_sources = crate::runtime::denied_socket_sources(&cfg);
     // Cross-service reads have no Service object — the policy base only
     // resolves relative paths, so the host-side service dir is close
     // enough for the informational violation list.
     let base = match svc {
         Some(s) => s.compose_path.parent().map(|p| p.to_path_buf()),
-        None => {
-            let cfg = state.config.get().await;
-            Some(FsPath::new(cfg.paths.host_services_root()).join(&name))
-        }
+        None => Some(FsPath::new(cfg.paths.host_services_root()).join(&name)),
     };
     let violations = caller_policy(&state, &user)
         .await
-        .map(|p| policy::validate_compose_in(&content, &p, base.as_deref()))
+        .map(|p| {
+            policy::validate_compose_in_runtime(&content, &p, base.as_deref(), &denied_sources)
+        })
         .unwrap_or_default();
     Ok(ok(ComposeResponse {
         content,
@@ -506,8 +511,15 @@ pub async fn put_compose(
     let svc = require_service_access(&state, &user, &name).await?;
     crate::compose::parse_check(&req.content).map_err(|e| bad_request(e.to_string()))?;
     let base = svc.compose_path.parent().map(|p| p.to_path_buf());
+    let cfg = state.config.get().await;
+    let denied_sources = crate::runtime::denied_socket_sources(&cfg);
     if let Some(pol) = caller_policy(&state, &user).await {
-        let v = policy::validate_compose_in(&req.content, &pol, base.as_deref());
+        let v = policy::validate_compose_in_runtime(
+            &req.content,
+            &pol,
+            base.as_deref(),
+            &denied_sources,
+        );
         if !v.is_empty() {
             state.audit.record(
                 &user.user.name,

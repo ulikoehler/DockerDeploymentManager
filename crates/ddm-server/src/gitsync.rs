@@ -358,7 +358,12 @@ fn policy_check_synced_compose(cfg: &AppConfig, src: &Path) -> Result<()> {
     }
     for f in files {
         let content = std::fs::read_to_string(&f)?;
-        let violations = crate::policy::validate_compose_in(&content, &policy, f.parent());
+        let violations = crate::policy::validate_compose_in_runtime(
+            &content,
+            &policy,
+            f.parent(),
+            &crate::runtime::denied_socket_sources(cfg),
+        );
         if !violations.is_empty() {
             let msg = violations
                 .iter()

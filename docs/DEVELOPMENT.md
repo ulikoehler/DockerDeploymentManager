@@ -35,9 +35,10 @@ CI (`.github/workflows/ci.yml`) runs all of the above.
 
 ## Running locally without Docker
 
-`host_exec: local` in config + a services dir you own; the docker socket is
-still required for container listing (or point `docker.socket` at a remote
-`tcp://`/`ssh://` host). `MockExec`/`MockDocker` cover unit tests.
+`host_exec: local` in config + a services dir you own; the container
+runtime socket is still required for container listing (or point
+`runtime.socket` at a remote `tcp://`/`ssh://` host). `MockExec`/`MockDocker`
+cover unit tests.
 
 ## Conventions
 

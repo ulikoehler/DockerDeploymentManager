@@ -1,0 +1,27 @@
+# Podman variant of ddm.service for rootful Podman.
+# For rootless Podman, remove the podman.socket Requires/After lines (or set
+# an explicit runtime.systemd_dependency in config.yaml for generated units).
+
+[Unit]
+Description=Docker Deployment Manager (Podman)
+Documentation=https://github.com/ulikoehler/DockerDeploymentManager
+After=podman.socket network-online.target
+Wants=network-online.target
+Requires=podman.socket
+
+[Service]
+Type=simple
+# Runs with effective host root by design: manages host systemd units,
+# container resources, and the service root. NOT sandboxed.
+ExecStart=/opt/ddm/bin/ddm-server --config /etc/ddm/config.yaml serve
+EnvironmentFile=-/etc/ddm/ddm.env
+Restart=always
+RestartSec=3
+NoNewPrivileges=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

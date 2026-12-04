@@ -50,6 +50,22 @@ pub enum Commands {
         #[arg(long)]
         dir: String,
     },
+
+    /// Manage rootless Podman runtime users (host provisioning).
+    RuntimeUser {
+        #[command(subcommand)]
+        cmd: RuntimeUserCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RuntimeUserCmd {
+    /// Enable linger and the user's `podman.socket` systemd unit.
+    /// The OS account must already exist (`useradd`) and be allowlisted via
+    /// `runtime.user` / `runtime.users`. Idempotent.
+    Ensure { name: String },
+    /// Print the resolved API socket path for a runtime user.
+    Socket { name: String },
 }
 
 #[derive(Subcommand)]
@@ -334,17 +350,43 @@ pub fn run_unit_template(config_path: &Path, name: &str, dir: &str) -> Result<()
         anyhow::bail!("invalid service name '{name}'");
     }
     let compose_bin = match cfg.systemd.compose_binary.trim() {
-        "auto" => "docker compose".to_string(),
+        "auto" => cfg.runtime_compose_command().join(" "),
         other => other.to_string(),
     };
-    let out = crate::systemd::render_unit(
+    let out = crate::systemd::render_unit_with_runtime(
         crate::systemd::DEFAULT_UNIT_TEMPLATE,
         name,
         dir,
         &cfg.paths.compose_file,
         &compose_bin,
+        &crate::systemd::UnitRuntimeContext::for_config(&cfg),
     );
     print!("{out}");
+    Ok(())
+}
+
+pub async fn run_runtime_user_command(config_path: &Path, cmd: &RuntimeUserCmd) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    if cfg.runtime.mode != crate::config::RuntimeMode::Rootless {
+        anyhow::bail!("runtime-user commands require runtime.mode=rootless");
+    }
+    let host = crate::hostexec::build(cfg.paths.host_exec, cfg.paths.nsenter_target);
+    match cmd {
+        RuntimeUserCmd::Ensure { name } => {
+            let allowed = cfg.runtime.user.as_deref() == Some(name.as_str())
+                || cfg.runtime.users.iter().any(|u| u.user == *name);
+            if !allowed {
+                anyhow::bail!("'{name}' is not allowlisted — add it to runtime.users first");
+            }
+            for step in crate::runtime::ensure_rootless_user(&host, name).await? {
+                println!("{step}");
+            }
+        }
+        RuntimeUserCmd::Socket { name } => {
+            let sock = crate::runtime::user_socket(&cfg, &host, name, None).await?;
+            println!("{sock}");
+        }
+    }
     Ok(())
 }
 

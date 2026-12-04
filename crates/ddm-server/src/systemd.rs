@@ -10,15 +10,11 @@ use std::sync::Arc;
 /// foreground `up` under a `simple` unit, `down` on stop and before start.
 pub const DEFAULT_UNIT_TEMPLATE: &str = r#"[Unit]
 Description={service}
-Requires=docker.service
-After=docker.service
-
+{runtime_dependency}
 [Service]
 Restart=always
-User=root
-Group=docker
 TimeoutStopSec=15
-WorkingDirectory={dir}
+{unit_user_line}{unit_group_line}{compose_env_lines}WorkingDirectory={dir}
 # Shutdown container (if running) when unit is started
 ExecStartPre={compose_bin} -f {compose_file} down
 ExecStart={compose_bin} -f {compose_file} up
@@ -28,7 +24,114 @@ ExecStop={compose_bin} -f {compose_file} down
 WantedBy=multi-user.target
 "#;
 
-/// Render the unit file for a service.
+/// Runtime-specific pieces rendered into a systemd unit. Keeping these as
+/// substitutions lets Docker keep its historical unit while Podman gets
+/// podman.socket / no docker group / DOCKER_HOST environment.
+#[derive(Debug, Clone, Default)]
+pub struct UnitRuntimeContext {
+    pub dependency: Option<String>,
+    pub user: Option<String>,
+    pub group: Option<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl UnitRuntimeContext {
+    #[cfg(test)]
+    fn docker() -> Self {
+        Self {
+            dependency: Some("docker.service".into()),
+            user: Some("root".into()),
+            group: Some("docker".into()),
+            env: vec![],
+        }
+    }
+
+    pub fn for_config(cfg: &AppConfig) -> Self {
+        let mut env = cfg.compose_environment().into_iter().collect::<Vec<_>>();
+        env.sort_by(|a, b| a.0.cmp(&b.0));
+        Self {
+            dependency: cfg.runtime_systemd_dependency(),
+            user: cfg.runtime_unit_user(),
+            group: cfg.runtime_unit_group(),
+            env,
+        }
+    }
+
+    /// Per-service context: a rootless `meta.runtime_user` gets its own
+    /// `User=` line and DOCKER_HOST/CONTAINER_HOST for that user's socket.
+    /// Falls back to `for_config` for docker/rootful/no-assignment.
+    pub async fn for_service(
+        cfg: &AppConfig,
+        host: &Arc<dyn HostExec>,
+        svc: &Service,
+    ) -> Result<Self> {
+        let base = Self::for_config(cfg);
+        let Some(user) = crate::runtime::service_runtime_user(cfg, &svc.meta)? else {
+            return Ok(base);
+        };
+        let socket =
+            crate::runtime::user_socket(cfg, host, &user, svc.meta.runtime_socket.as_deref())
+                .await?;
+        let mut env = crate::runtime::environment_for_socket(cfg, &socket)
+            .into_iter()
+            .collect::<Vec<_>>();
+        env.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(Self {
+            user: Some(user),
+            env,
+            ..base
+        })
+    }
+}
+
+fn systemd_env_value(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Render a unit with an explicit runtime context.
+pub fn render_unit_with_runtime(
+    template: &str,
+    service: &str,
+    host_dir: &str,
+    compose_file: &str,
+    compose_bin: &str,
+    runtime: &UnitRuntimeContext,
+) -> String {
+    let dependency = runtime
+        .dependency
+        .as_deref()
+        .map(|d| format!("Requires={d}\nAfter={d}\n"))
+        .unwrap_or_default();
+    let user = runtime
+        .user
+        .as_deref()
+        .map(|u| format!("User={u}\n"))
+        .unwrap_or_default();
+    let group = runtime
+        .group
+        .as_deref()
+        .map(|g| format!("Group={g}\n"))
+        .unwrap_or_default();
+    let env = runtime
+        .env
+        .iter()
+        .map(|(k, v)| format!("Environment={k}={}\n", systemd_env_value(v)))
+        .collect::<String>();
+    template
+        .replace("{service}", service)
+        .replace("{dir}", host_dir)
+        .replace("{compose_file}", compose_file)
+        .replace("{compose_bin}", compose_bin)
+        .replace("{runtime_dependency}", &dependency)
+        .replace("{unit_user_line}", &user)
+        .replace("{unit_group_line}", &group)
+        .replace("{compose_env_lines}", &env)
+}
+
+/// Render the unit file for a service. This compatibility wrapper preserves
+/// the historical Docker rendering used by tests.
+#[cfg(test)]
 pub fn render_unit(
     template: &str,
     service: &str,
@@ -36,11 +139,14 @@ pub fn render_unit(
     compose_file: &str,
     compose_bin: &str,
 ) -> String {
-    template
-        .replace("{service}", service)
-        .replace("{dir}", host_dir)
-        .replace("{compose_file}", compose_file)
-        .replace("{compose_bin}", compose_bin)
+    render_unit_with_runtime(
+        template,
+        service,
+        host_dir,
+        compose_file,
+        compose_bin,
+        &UnitRuntimeContext::docker(),
+    )
 }
 
 fn load_template(cfg: &AppConfig) -> String {
@@ -51,30 +157,100 @@ fn load_template(cfg: &AppConfig) -> String {
         .unwrap_or_else(|| DEFAULT_UNIT_TEMPLATE.to_string())
 }
 
-/// Resolve the compose binary on the host. `auto` = try `docker compose`
-/// (v2 plugin), then `docker-compose`.
+fn unit_word(s: &str) -> String {
+    if s.contains(char::is_whitespace) || s.contains('\'') {
+        crate::runtime::shell_quote(s)
+    } else {
+        s.to_string()
+    }
+}
+
+fn argv_string(argv: &[String]) -> String {
+    argv.iter()
+        .map(|s| unit_word(s))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Resolve the compose command on the host for unit files. `auto` follows
+/// the configured runtime: Docker keeps the historical docker-compose →
+/// docker compose order; rootful Podman prefers `podman compose`; rootless
+/// Podman is restricted to Docker-compatible providers so commands reach
+/// the configured user API socket.
 pub async fn resolve_compose_bin(cfg: &AppConfig, host: &Arc<dyn HostExec>) -> Result<String> {
     let pref = cfg.systemd.compose_binary.trim();
     if pref != "auto" {
         return Ok(pref.to_string());
     }
-    // prefer docker-compose (v1 standalone matches the article), then plugin
-    for cand in ["docker-compose", "docker"] {
-        if let Some(p) = host.which(cand).await? {
-            if cand == "docker" {
-                // verify the compose plugin exists
-                let out = host
-                    .run("docker", &["compose".into(), "version".into()])
-                    .await?;
-                if out.success() {
-                    return Ok(format!("{p} compose"));
+    if let Some(argv) = &cfg.runtime.compose_command {
+        return Ok(argv_string(argv));
+    }
+
+    match (cfg.runtime.engine, cfg.runtime.mode) {
+        (crate::config::RuntimeEngine::Podman, crate::config::RuntimeMode::Rootful) => {
+            for cand in ["podman", "docker-compose", "docker"] {
+                if let Some(p) = host.which(cand).await? {
+                    if cand == "docker" {
+                        let out = host
+                            .run("docker", &["compose".into(), "version".into()])
+                            .await?;
+                        if out.success() {
+                            return Ok(format!("{} compose", unit_word(&p)));
+                        }
+                        continue;
+                    }
+                    if cand == "podman" {
+                        let out = host
+                            .run("podman", &["compose".into(), "version".into()])
+                            .await?;
+                        if out.success() {
+                            return Ok(format!("{} compose", unit_word(&p)));
+                        }
+                        continue;
+                    }
+                    return Ok(p);
                 }
-                continue;
             }
-            return Ok(p);
+            anyhow::bail!("no compose provider found on host (podman compose / docker-compose / docker compose)")
+        }
+        (crate::config::RuntimeEngine::Podman, crate::config::RuntimeMode::Rootless) => {
+            // prefer docker-compose, then docker compose plugin
+            for cand in ["docker-compose", "docker"] {
+                if let Some(p) = host.which(cand).await? {
+                    if cand == "docker" {
+                        let out = host
+                            .run("docker", &["compose".into(), "version".into()])
+                            .await?;
+                        if out.success() {
+                            return Ok(format!("{} compose", unit_word(&p)));
+                        }
+                        continue;
+                    }
+                    return Ok(p);
+                }
+            }
+            anyhow::bail!("no Docker-compatible compose provider found on host (docker-compose / docker compose)")
+        }
+        (crate::config::RuntimeEngine::Docker, _) => {
+            // prefer docker-compose (v1 standalone matches the article), then plugin
+            for cand in ["docker-compose", "docker"] {
+                if let Some(p) = host.which(cand).await? {
+                    if cand == "docker" {
+                        // verify the compose plugin exists
+                        let out = host
+                            .run("docker", &["compose".into(), "version".into()])
+                            .await?;
+                        if out.success() {
+                            return Ok(format!("{} compose", unit_word(&p)));
+                        }
+                        continue;
+                    }
+                    return Ok(p);
+                }
+            }
+            anyhow::bail!("no compose binary found on host (docker-compose / docker compose)")
         }
     }
-    anyhow::bail!("no compose binary found on host (docker-compose / docker compose)")
 }
 
 /// Render the unit for `svc` using host-resolved compose binary.
@@ -90,12 +266,13 @@ pub async fn render_unit_for(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "docker-compose.yml".into());
-    Ok(render_unit(
+    Ok(render_unit_with_runtime(
         &template,
         &svc.name,
         &svc.host_dir.to_string_lossy(),
         &compose_file,
         &compose_bin,
+        &UnitRuntimeContext::for_service(cfg, host, svc).await?,
     ))
 }
 
@@ -225,11 +402,13 @@ pub async fn check_unit(
                 format!("WorkingDirectory differs from {}", svc.host_dir.display()),
             ));
         }
-        if !content.contains("Requires=docker.service") {
-            issues.push(issue(
-                "docker_dep_missing",
-                "unit does not require docker.service",
-            ));
+        if let Some(dep) = cfg.runtime_systemd_dependency() {
+            if !content.contains(&format!("Requires={dep}")) {
+                issues.push(issue(
+                    "runtime_dep_missing",
+                    format!("unit does not require {dep}"),
+                ));
+            }
         }
         let compose_file = svc
             .compose_path
@@ -373,6 +552,7 @@ pub async fn journal_logs(host: &Arc<dyn HostExec>, unit: &str, lines: usize) ->
 mod tests {
     use super::*;
     use crate::hostexec::{HostOutput, MockExec};
+    use std::path::PathBuf;
 
     #[test]
     fn render_default_unit() {
@@ -430,5 +610,141 @@ mod tests {
     #[test]
     fn list_units_parses() {
         // pure parse path exercised indirectly in api tests
+    }
+
+    fn test_service(dir: &Path) -> Service {
+        Service {
+            name: "podapp".into(),
+            dir: dir.to_path_buf(),
+            host_dir: PathBuf::from("/opt/services/podapp"),
+            compose_path: dir.join("docker-compose.yml"),
+            meta: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn renders_rootful_podman_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.runtime.engine = crate::config::RuntimeEngine::Podman;
+        cfg.runtime.socket = Some("/run/podman/podman.sock".into());
+        cfg.runtime.compose_command = Some(vec!["podman".into(), "compose".into()]);
+        let svc = test_service(tmp.path());
+        let host: Arc<dyn HostExec> = Arc::new(MockExec::new());
+        let unit = render_unit_for(&cfg, &host, &svc).await.unwrap();
+        assert!(unit.contains("Requires=podman.socket"), "{unit}");
+        assert!(unit.contains("After=podman.socket"), "{unit}");
+        assert!(!unit.contains("Group=docker"), "{unit}");
+        assert!(
+            unit.contains("ExecStart=podman compose -f docker-compose.yml up"),
+            "{unit}"
+        );
+    }
+
+    #[tokio::test]
+    async fn renders_rootless_podman_unit_with_docker_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.runtime.engine = crate::config::RuntimeEngine::Podman;
+        cfg.runtime.mode = crate::config::RuntimeMode::Rootless;
+        cfg.runtime.user = Some("podmanuser".into());
+        cfg.runtime.socket = Some("/run/user/1000/podman/podman.sock".into());
+        cfg.runtime.compose_command = Some(vec!["docker-compose".into()]);
+        let svc = test_service(tmp.path());
+        let host: Arc<dyn HostExec> = Arc::new(MockExec::new());
+        let unit = render_unit_for(&cfg, &host, &svc).await.unwrap();
+        assert!(!unit.contains("Requires="), "{unit}");
+        assert!(unit.contains("User=podmanuser"), "{unit}");
+        assert!(!unit.contains("Group=docker"), "{unit}");
+        assert!(
+            unit.contains("Environment=DOCKER_HOST=\"unix:///run/user/1000/podman/podman.sock\""),
+            "{unit}"
+        );
+        assert!(
+            unit.contains("ExecStart=docker-compose -f docker-compose.yml up"),
+            "{unit}"
+        );
+    }
+
+    #[tokio::test]
+    async fn renders_per_user_rootless_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.runtime.engine = crate::config::RuntimeEngine::Podman;
+        cfg.runtime.mode = crate::config::RuntimeMode::Rootless;
+        cfg.runtime.user = Some("alice".into());
+        cfg.runtime.socket = Some("/run/user/1000/podman/podman.sock".into());
+        cfg.runtime.users = vec![crate::config::RuntimeUserConfig {
+            user: "bob".into(),
+            socket: None,
+        }];
+        cfg.runtime.compose_command = Some(vec!["docker".into(), "compose".into()]);
+        let mock = MockExec::new();
+        mock.on("id", |_, args| HostOutput {
+            status: 0,
+            stdout: match args.get(1).map(|s| s.as_str()) {
+                Some("bob") => "1001\n".into(),
+                _ => "1000\n".into(),
+            },
+            stderr: String::new(),
+        });
+        let host: Arc<dyn HostExec> = Arc::new(mock);
+        let mut svc = test_service(tmp.path());
+        svc.meta.runtime_user = Some("bob".into());
+        let unit = render_unit_for(&cfg, &host, &svc).await.unwrap();
+        assert!(unit.contains("User=bob"), "{unit}");
+        assert!(
+            unit.contains("Environment=DOCKER_HOST=\"unix:///run/user/1001/podman/podman.sock\""),
+            "{unit}"
+        );
+        // a service without assignment stays on the default user/socket
+        let svc2 = test_service(tmp.path());
+        let unit2 = render_unit_for(&cfg, &host, &svc2).await.unwrap();
+        assert!(unit2.contains("User=alice"), "{unit2}");
+        assert!(
+            unit2.contains("Environment=DOCKER_HOST=\"unix:///run/user/1000/podman/podman.sock\""),
+            "{unit2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_bin_auto_supports_podman_and_rootless() {
+        let mock = MockExec::new();
+        mock.on("sh", |_, args| {
+            let cmd = args.get(1).cloned().unwrap_or_default();
+            let found = cmd.contains("podman") || cmd.contains("docker-compose");
+            HostOutput {
+                status: if found { 0 } else { 1 },
+                stdout: if cmd.contains("podman") {
+                    "/usr/bin/podman\n".into()
+                } else {
+                    "/usr/bin/docker-compose\n".into()
+                },
+                stderr: String::new(),
+            }
+        });
+        mock.on("podman", |_, _| HostOutput {
+            status: 0,
+            stdout: "podman compose version\n".into(),
+            stderr: String::new(),
+        });
+        let exec: Arc<dyn HostExec> = Arc::new(mock);
+
+        let mut rootful = AppConfig::default();
+        rootful.runtime.engine = crate::config::RuntimeEngine::Podman;
+        assert_eq!(
+            resolve_compose_bin(&rootful, &exec).await.unwrap(),
+            "/usr/bin/podman compose"
+        );
+
+        let mut rootless = AppConfig::default();
+        rootless.runtime.engine = crate::config::RuntimeEngine::Podman;
+        rootless.runtime.mode = crate::config::RuntimeMode::Rootless;
+        rootless.runtime.user = Some("u".into());
+        rootless.runtime.socket = Some("/run/user/1000/podman/podman.sock".into());
+        assert_eq!(
+            resolve_compose_bin(&rootless, &exec).await.unwrap(),
+            "/usr/bin/docker-compose"
+        );
     }
 }

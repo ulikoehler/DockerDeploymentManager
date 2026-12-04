@@ -1,8 +1,10 @@
 # Docker Deployment Manager (ddm)
 
-A generic, self-hosting manager for docker-compose deployments on a single
-host. ddm is a **single binary** (`ddm-server`, web UI + REST API + MCP +
-CLI compiled in) installed bare-metal as a systemd service. It manages
+A generic, self-hosting manager for container-compose deployments on a
+single host. ddm supports Docker and Podman (rootful and rootless Podman
+through its Docker-compatible API). ddm is a **single binary**
+(`ddm-server`, web UI + REST API + MCP + CLI compiled in) installed
+bare-metal as a systemd service. It manages
 compose projects, their systemd units, restic backups, and
 monitoring/alerting — all behind a web UI, REST API, and a Python CLI.
 An optional privileged Docker image is published for hosts that prefer
@@ -21,15 +23,16 @@ API, or CLI you can pull/update/restart them, edit their compose files and
 generated systemd units, stream filtered logs, schedule restic backups, and
 get notified on health-check failures or error patterns in logs.
 
-Because it needs to control the **host**'s systemd and docker, ddm runs with
-effective host root — bare-metal it calls `systemctl`/`docker`/`restic`
-directly (`host_exec: local`); in the optional container deploy, host
-commands run via `nsenter` into PID 1's namespaces. Compose files live on a
-bind mount (container) or directly on the host (bare metal) so generated
-systemd units reference real paths.
+Because it needs to control the **host**'s systemd and container runtime,
+ddm runs with effective host root — bare-metal it calls
+`systemctl`/`docker`/`podman`/`restic` directly (`host_exec: local`); in
+the optional container deploy, host commands run via `nsenter` into PID 1's
+namespaces. Compose files live on a bind mount (container) or directly on
+the host (bare metal) so generated systemd units reference real paths.
 
-**Host requirements**: docker + compose, systemd, optionally `restic` for
-backups.
+**Host requirements**: Docker or Podman plus a supported compose provider
+(`docker compose`, `docker-compose`, or `podman compose`), systemd,
+optionally `restic` for backups.
 
 ## Features
 
@@ -43,9 +46,10 @@ backups.
   per user).
 - **systemd units** — TechOverflow-style generated units
   (`ExecStartPre=down` / foreground `ExecStart=up` / `ExecStop=down`,
-  `Restart=always`, `Requires=docker.service`), plus `unit check` /
+  `Restart=always`, runtime-aware `Requires=`/`After=` such as
+  `docker.service` or `podman.socket`), plus `unit check` /
   `regenerate` for existing services (detects missing, disabled, inactive,
-  workdir/compose drift, missing docker dependency, `systemd-analyze verify`
+  workdir/compose drift, missing runtime dependency, `systemd-analyze verify`
   failures).
 - **Service creation** — raw compose paste or `service_templates` with
   variables; optional unit generation + enable + start.
@@ -99,7 +103,8 @@ in the UI immediately.
 
 Prefer containers? `docker compose up -d --build` still works — see
 `docs/DEPLOYMENT.md` (Docker packaging is optional, not the standard
-install path).
+install path). For Podman, mount the Podman socket and configure
+`runtime.engine: podman` as described in `docs/DEPLOYMENT.md`.
 
 ## Repository layout
 

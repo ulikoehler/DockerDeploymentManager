@@ -100,10 +100,16 @@ pub async fn config_status(
     ok(state.config.reload_status().await)
 }
 
-pub async fn health() -> Json<serde_json::Value> {
+pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let runtime = state
+        .agent
+        .runtime_status()
+        .await
+        .unwrap_or_else(|e| serde_json::json!({ "error": format!("{e:#}") }));
     Json(serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "runtime": runtime,
     }))
 }
 

@@ -158,7 +158,7 @@ async fn handle_conn(
             write_resp(&mut w, &resp).await?;
         }
         AgentRequest::Call { verb, token } => {
-            let resp = match core.call(verb, &token).await {
+            let resp = match core.call(*verb, &token).await {
                 Ok(data) => AgentResponse::Ok { data },
                 Err(e) => AgentResponse::Err {
                     error: AgentError {
@@ -168,6 +168,15 @@ async fn handle_conn(
                 },
             };
             write_resp(&mut w, &resp).await?;
+        }
+        AgentRequest::RuntimeStatus => {
+            write_resp(
+                &mut w,
+                &AgentResponse::Ok {
+                    data: core.runtime_status().await,
+                },
+            )
+            .await?;
         }
         AgentRequest::Exec {
             verb,

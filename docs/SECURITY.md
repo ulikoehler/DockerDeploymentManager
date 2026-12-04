@@ -2,8 +2,8 @@
 
 ## Threat model
 
-ddm manages docker deployments and host systemd units. Unmitigated, that is a
-**root-equivalent service**: it owns the docker socket and (via
+ddm manages container deployments and host systemd units. Unmitigated, that is a
+**root-equivalent service**: it owns the container-runtime socket and (via
 `nsenter -t 1` or a privileged container) host `systemctl`, restic backups and
 arbitrary file writes under `services_root`. Anyone reaching the API with a
 valid token can do what their roles/features/policies permit; `admin` or a
@@ -52,7 +52,7 @@ compose policy), user store, config hot-reload, monitor, executions.
 At startup it drops to a dedicated `ddm` user (`NoNewPrivileges=yes`,
 `ProtectSystem=strict`, read-write only on state/service dirs, seccomp
 allowlist). It is deliberately **not** in the `docker` group and has no
-sudo — a compromised server cannot touch `docker.sock`, `systemctl`, or
+sudo — a compromised server cannot touch the runtime socket, `systemctl`, or
 root files on its own; every privileged effect goes through the socket.
 
 ### ddm-agent (privileged)
@@ -62,7 +62,7 @@ capability. Hard rules:
 
 - **No shell across the boundary.** Requests are typed verbs with argv
   vectors — never a command string. `Compose{project, action}` becomes
-  `docker compose -p <project> <action>` constructed *inside* the agent.
+  configured compose provider argv constructed *inside* the agent.
   Whole injection classes (the `cd '{work_dir}'` case) become impossible.
 - **Re-validation at the boundary** (defense in depth — the server also
   checks, the agent re-checks independently): service name charset +
@@ -151,7 +151,7 @@ the login that produced it.
    on *every* compose write, so even `compose_policy: unrestricted` users
    cannot exceed it; set `policy_floor: unrestricted` to opt out. Strict
    denies `privileged`,
-   host namespaces, docker-socket mounts, devices, `cap_add`, `sysctls`,
+   host namespaces, container-runtime socket mounts, devices, `cap_add`, `sysctls`,
    bind mounts, isolation overrides, low ports, path escapes,
    `.restic_password` mounts, out-of-dir `extends`/`include`.
    Independently of the named policy, every non-admin user carries a
@@ -257,6 +257,19 @@ the login that produced it.
    atomically, and a short body (client disconnected mid-upload) is never
    committed. Locks are advisory only: in-memory, expiring, and not shared
    between instances.
+12. **Container runtime modes** — `runtime.engine`/`mode` select Docker or
+   Podman and rootful/rootless operation. Rootless Podman is socket-mediated:
+   the agent stays root, but generated units run the compose provider as
+   `runtime.user` with `DOCKER_HOST`/`CONTAINER_HOST` pointed at that user's
+   API socket, and rootless mode rejects non-Docker-compatible providers so
+   commands cannot silently target rootful Podman storage. With
+   `runtime.users`, a service's `meta.yaml: runtime_user` assigns it to a
+   different allowlisted user's socket/storage; the allowlist is enforced at
+   meta-write time and again at execution time (fail closed), so a caller
+   cannot steer a service at an arbitrary system account. The compose
+   policy's socket denies cover `docker.sock`, `podman.sock`, and every
+   configured runtime socket (`runtime.socket` + `runtime.users[].socket`),
+   so managed services cannot mount the runtime API into containers.
 
 ## Transport & endpoint hardening
 
@@ -426,8 +439,8 @@ design guarantees, and re-test after major auth changes:
 
 ### Deployment realities
 
-- **The Docker image is packaging, not isolation.** The container runs
-  `privileged: true` + `pid: host` + docker.sock and reaches the host via
+- **The container image is packaging, not isolation.** The container runs
+  `privileged: true` + `pid: host` + the runtime socket and reaches the host via
   `nsenter` — a compromised ddm process gets host root regardless of the
   container boundary. Bare-metal (`host_exec: local`) has the identical
   real-world posture with a smaller code path; prefer it unless you

@@ -1221,7 +1221,7 @@ impl DdmMcp {
 
     #[tool(description = "Health check")]
     async fn health(&self) -> Result<McpJson<Value>, ErrorData> {
-        Ok(McpJson(api::misc::health().await.0))
+        Ok(McpJson(api::misc::health(self.st()).await.0))
     }
 }
 

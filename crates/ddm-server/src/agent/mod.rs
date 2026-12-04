@@ -98,7 +98,7 @@ impl Agent {
             Agent::Local(core) => core.call(verb, token).await,
             Agent::Remote(s) => {
                 s.roundtrip(&AgentRequest::Call {
-                    verb,
+                    verb: Box::new(verb),
                     token: token.into(),
                 })
                 .await
@@ -114,6 +114,14 @@ impl Agent {
     ) -> Result<T> {
         let v = self.call(verb, token).await?;
         serde_json::from_value(v).context("decoding agent response")
+    }
+
+    /// Non-secret container-runtime capability summary.
+    pub async fn runtime_status(&self) -> Result<serde_json::Value> {
+        match self {
+            Agent::Local(core) => Ok(core.runtime_status().await),
+            Agent::Remote(s) => s.roundtrip(&AgentRequest::RuntimeStatus).await,
+        }
     }
 
     /// Start a streamed execution. Registers the execution in `mgr`, spawns

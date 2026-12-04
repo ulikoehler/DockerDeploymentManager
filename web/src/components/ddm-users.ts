@@ -17,7 +17,7 @@ const FEATURE_LABELS: Record<string, string> = {
   edit_files: 'edit files & git',
   exec_containers: 'exec in containers',
   mount_files: 'mount files (WebDAV)',
-  push_images: 'push docker images (registry)',
+  push_images: 'push container images (registry)',
 };
 
 @customElement('ddm-users')
@@ -169,7 +169,7 @@ export class DdmUsers extends LitElement {
           <li><b>features</b> — per-capability switches (compose, files, backups, exec…); admin ignores them</li>
           <li><b>access rules</b> — per-service allow/deny (exact/glob/regex, first match wins); unmatched services fall back to the server's <code>default_access</code></li>
           <li><b>compose policy</b> — which compose features this user may use (strict/relaxed/unrestricted); "default" inherits the server policy</li>
-          <li><b>restrictions</b> — hard denies (privileged, host namespaces, docker socket, devices…) applied on top of everything except admin</li>
+          <li><b>restrictions</b> — hard denies (privileged, host namespaces, container runtime socket, devices…) applied on top of everything except admin</li>
           <li>scoped <a href="#/token">tokens</a> can only ever narrow these — never widen</li>
         </ul>
       </details>

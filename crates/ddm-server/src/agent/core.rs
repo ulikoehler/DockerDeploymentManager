@@ -5,7 +5,7 @@
 use super::proto::*;
 use crate::auth::{Claims, JwtKeys, LoginThrottle, TokenScope};
 use crate::config::{AppConfig, CommandArg, CommandDefinition, CommandItem, SharedConfig};
-use crate::docker::{compose_argv, DockerApi};
+use crate::docker::DockerApi;
 use crate::exec::{self, shell_item};
 use crate::hostexec::HostExec;
 use crate::protocol::{EventMessage, ServerMessage};
@@ -67,6 +67,7 @@ fn cmd(program: &str, args: &[&str]) -> CommandDefinition {
     CommandDefinition {
         program: program.to_string(),
         args: args.iter().map(|a| arg(a)).collect(),
+        env: HashMap::new(),
     }
 }
 
@@ -105,6 +106,7 @@ fn host_wrap(cfg: &AppConfig, defs: Vec<CommandDefinition>) -> Vec<CommandDefini
             CommandDefinition {
                 program: "nsenter".to_string(),
                 args: argv.iter().map(|s| arg(s)).collect(),
+                env: d.env,
             }
         })
         .collect()
@@ -136,6 +138,11 @@ pub struct AgentCore {
     pub throttle: LoginThrottle,
     pub pepper: String,
     pub docker: Arc<dyn DockerApi>,
+    runtime_probe: Mutex<Option<crate::docker::RuntimeProbe>>,
+    runtime_probe_error: Mutex<Option<String>>,
+    /// Per-rootless-user availability for `/api/health` (user, available,
+    /// engine/error — socket paths omitted).
+    runtime_users: Mutex<Vec<serde_json::Value>>,
     pub host: Arc<dyn HostExec>,
     pub gitsync: Arc<crate::gitsync::Gitsync>,
     /// Root-owned append-only justification log.
@@ -271,6 +278,9 @@ impl AgentCore {
             throttle: LoginThrottle::new(),
             pepper,
             docker,
+            runtime_probe: Mutex::new(None),
+            runtime_probe_error: Mutex::new(None),
+            runtime_users: Mutex::new(Vec::new()),
             host,
             gitsync,
             audit: Mutex::new(file),
@@ -280,6 +290,37 @@ impl AgentCore {
             last_webhook_sync: Mutex::new(None),
             tokens: Mutex::new(TokenBook::load(tokens_path)),
             short_tokens: Mutex::new(ShortTokenMap::load(short_tokens_path)),
+        })
+    }
+
+    pub fn set_runtime_probe(
+        &self,
+        probe: Option<crate::docker::RuntimeProbe>,
+        error: Option<String>,
+    ) {
+        *self.runtime_probe.lock().unwrap() = probe;
+        *self.runtime_probe_error.lock().unwrap() = error;
+    }
+
+    pub fn set_runtime_users(&self, users: Vec<serde_json::Value>) {
+        *self.runtime_users.lock().unwrap() = users;
+    }
+
+    /// Non-secret runtime capability summary for `/api/health` and status
+    /// checks. The socket path is intentionally omitted.
+    pub async fn runtime_status(&self) -> serde_json::Value {
+        let cfg = self.cfg.get().await;
+        serde_json::json!({
+            "engine": cfg.runtime.engine,
+            "mode": cfg.runtime.mode,
+            "available": self.runtime_probe.lock().unwrap().is_some(),
+            "probe": self.runtime_probe.lock().unwrap().clone(),
+            "probe_error": self.runtime_probe_error.lock().unwrap().clone(),
+            "socket_configured": !cfg.runtime_socket().is_empty(),
+            "compose_command": cfg.runtime_compose_command(),
+            "cli_command": cfg.runtime_cli_command(),
+            "systemd_dependency": cfg.runtime_systemd_dependency(),
+            "users": self.runtime_users.lock().unwrap().clone(),
         })
     }
 
@@ -530,7 +571,7 @@ impl AgentCore {
         token: &str,
         service: &str,
     ) -> Result<(Claims, User)> {
-        let (claims, user) = self.scoped_user(token, &cfg)?;
+        let (claims, user) = self.scoped_user(token, cfg)?;
         if !crate::permissions::can_access_service(&user, service, cfg.security.default_access) {
             bail!("service access denied: {service}");
         }
@@ -743,12 +784,12 @@ impl AgentCore {
             // additionally mirrors the server's group-membership gate so a
             // non-admin operator cannot read arbitrary unit logs.
             SyncVerb::ListUnits { .. } => {
-                let (_c, u) = self.scoped_user(token, &cfg)?;
+                let (_c, u) = self.scoped_user(token, cfg)?;
                 Self::require_feature(&u, u.has_role("operator"), "operator role")?;
                 Ok(Some(u))
             }
             SyncVerb::Journal { unit, .. } => {
-                let (_c, u) = self.scoped_user(token, &cfg)?;
+                let (_c, u) = self.scoped_user(token, cfg)?;
                 Self::require_feature(&u, u.has_role("operator"), "operator role")?;
                 if !u.is_admin() && !unit_in_group(cfg, unit) {
                     bail!("unit outside configured systemd groups");
@@ -759,7 +800,7 @@ impl AgentCore {
             // in service list/detail — reachable with plain service access —
             // so allow either operator, or access to the matching service.
             SyncVerb::UnitState { unit } | SyncVerb::UnitPathExists { unit } => {
-                let (_c, u) = self.scoped_user(token, &cfg)?;
+                let (_c, u) = self.scoped_user(token, cfg)?;
                 let svc = unit.strip_suffix(".service").unwrap_or(unit);
                 if u.has_role("operator")
                     || crate::permissions::can_access_service(&u, svc, cfg.security.default_access)
@@ -770,7 +811,7 @@ impl AgentCore {
             }
             // ---- execution cancel: same gate as running command items ----
             SyncVerb::ExecCancel { .. } => {
-                let (_c, u) = self.scoped_user(token, &cfg)?;
+                let (_c, u) = self.scoped_user(token, cfg)?;
                 Self::require_feature(
                     &u,
                     u.features.run_commands || u.has_role("operator"),
@@ -780,7 +821,7 @@ impl AgentCore {
             }
             // ---- gitops surface is admin-only server-side ----
             SyncVerb::GitSyncRun | SyncVerb::GitSyncPush | SyncVerb::GitSyncStatus => {
-                let (_c, u) = self.scoped_user(token, &cfg)?;
+                let (_c, u) = self.scoped_user(token, cfg)?;
                 Self::require_admin(&u)?;
                 Ok(Some(u))
             }
@@ -810,7 +851,7 @@ impl AgentCore {
                 Ok(u)
             }
             ExecVerb::SectionItem { section, item, .. } => {
-                let (_c, u) = self.scoped_user(token, &cfg)?;
+                let (_c, u) = self.scoped_user(token, cfg)?;
                 // mirror api::commands_api::authorized_item on the fresh user
                 if !u.is_admin() && !u.features.run_commands {
                     bail!("run_commands required");
@@ -836,7 +877,7 @@ impl AgentCore {
                 Ok(u)
             }
             ExecVerb::SystemdCommand { target, .. } | ExecVerb::SystemdRestart { target } => {
-                let (_c, u) = self.scoped_user(token, &cfg)?;
+                let (_c, u) = self.scoped_user(token, cfg)?;
                 Self::require_feature(&u, u.has_role("operator"), "operator role")?;
                 // Mirror the server: non-admin operators may only touch
                 // units covered by a configured group.
@@ -878,7 +919,7 @@ impl AgentCore {
                 Ok(u)
             }
             ExecVerb::ServiceCreate { .. } => {
-                let (c, u) = self.scoped_user(token, &cfg)?;
+                let (c, u) = self.scoped_user(token, cfg)?;
                 Self::require_feature(&u, feat(|f| f.create_services, &u), "create_services")?;
                 self.enforce_service_create_cap(cfg, &c)?;
                 Ok(u)
@@ -891,7 +932,7 @@ impl AgentCore {
             // Passive log streams still get the container→service check:
             // a compromised server could feed any container id here.
             ExecVerb::ContainerLogs { id, .. } => {
-                let (_c, u) = self.scoped_user(token, &cfg)?;
+                let (_c, u) = self.scoped_user(token, cfg)?;
                 self.authorize_container(cfg, &u, id).await?;
                 Ok(u)
             }
@@ -903,7 +944,7 @@ impl AgentCore {
                 if command.is_empty() {
                     bail!("empty command");
                 }
-                let (claims, u) = self.scoped_user(token, &cfg)?;
+                let (claims, u) = self.scoped_user(token, cfg)?;
                 Self::require_feature(&u, feat(|f| f.exec_containers, &u), "exec_containers")?;
                 let project = self
                     .docker
@@ -940,7 +981,7 @@ impl AgentCore {
                 Ok(u)
             }
             ExecVerb::ImageLoad { .. } => {
-                let (_c, u) = self.scoped_user(token, &cfg)?;
+                let (_c, u) = self.scoped_user(token, cfg)?;
                 Self::require_feature(&u, feat(|f| f.push_images, &u), "push_images")?;
                 Ok(u)
             }
@@ -985,7 +1026,9 @@ impl AgentCore {
                 // grants access to these when the scope asks for it.
                 let cfg = self.cfg.get().await;
                 let created_services = self.services_created_by(&claims, &cfg);
-                Ok(serde_json::json!({"claims": claims, "user": user, "created_services": created_services}))
+                Ok(
+                    serde_json::json!({"claims": claims, "user": user, "created_services": created_services}),
+                )
             }
             CryptoOp::Mint {
                 token,
@@ -1277,6 +1320,7 @@ impl AgentCore {
         })?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_mint(
         &self,
         parent: &str,
@@ -1362,26 +1406,13 @@ impl AgentCore {
             &scope_bl,
             read_other_service_files,
         ) {
-            (
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                false,
-            ) => None,
+            (None, None, None, None, None, false, None, None, false) => None,
             _ => Some(TokenScope {
                 services: intersect(&parent_claims.scope, |s| &s.services, &services),
                 actions: intersect(&parent_claims.scope, |s| &s.actions, &actions),
                 ops: intersect(&parent_claims.scope, |s| &s.ops, &ops),
                 service_creates: match (
-                    parent_claims
-                        .scope
-                        .as_ref()
-                        .and_then(|s| s.service_creates),
+                    parent_claims.scope.as_ref().and_then(|s| s.service_creates),
                     service_creates,
                 ) {
                     (Some(p), Some(r)) => Some(p.min(r)),
@@ -1488,11 +1519,7 @@ impl AgentCore {
                 service_creates: scope.as_ref().and_then(|s| s.service_creates),
                 manage_created: scope.as_ref().map(|s| s.manage_created).unwrap_or(false),
                 create_domain: scope.as_ref().and_then(|s| s.create_domain.clone()),
-                browser_login_denied: scope
-                    .as_ref()
-                    .and_then(|s| s.browser_login)
-                    .unwrap_or(true)
-                    == false,
+                browser_login_denied: !scope.as_ref().and_then(|s| s.browser_login).unwrap_or(true),
                 read_other_service_files: scope
                     .as_ref()
                     .map(|s| s.read_other_service_files)
@@ -1521,12 +1548,7 @@ impl AgentCore {
     async fn do_token_login(&self, token: &str) -> Result<serde_json::Value> {
         let jwt = self.resolve_token(token);
         let (claims, _user) = self.token_user(&jwt)?;
-        if claims
-            .scope
-            .as_ref()
-            .and_then(|s| s.browser_login)
-            == Some(false)
-        {
+        if claims.scope.as_ref().and_then(|s| s.browser_login) == Some(false) {
             bail!("browser login is not allowed for this token");
         }
         self.justify(&claims, "token_login", &claims.sub);
@@ -1720,7 +1742,8 @@ impl AgentCore {
                 path,
                 content,
             } => {
-                let (claims, _u) = self.justify_token(token, "file_write", &format!("{service}:{path}"))?;
+                let (claims, _u) =
+                    self.justify_token(token, "file_write", &format!("{service}:{path}"))?;
                 if content.len() > MAX_FILE_WRITE {
                     bail!("file too large");
                 }
@@ -1734,7 +1757,10 @@ impl AgentCore {
                         .ok_or_else(|| anyhow!("authorization state missing"))?;
                     self.guard_compose_write(&cfg, &svc.dir, &content, u)?;
                     Self::enforce_create_domain(
-                        claims.scope.as_ref().and_then(|s| s.create_domain.as_deref()),
+                        claims
+                            .scope
+                            .as_ref()
+                            .and_then(|s| s.create_domain.as_deref()),
                         &content,
                     )?;
                 }
@@ -2052,6 +2078,7 @@ impl AgentCore {
             SyncVerb::MetaWrite { service, meta } => {
                 self.justify_token(token, "meta_write", &service)?;
                 let svc = svc_ops::get_service(&cfg, &service)?;
+                crate::runtime::validate_service_meta_runtime(&cfg, &meta)?;
                 svc_ops::save_meta(&svc.dir, &meta)?;
                 Ok(serde_json::json!(true))
             }
@@ -2066,7 +2093,10 @@ impl AgentCore {
                 let (claims, _u) = self.justify_token(token, "compose_write", &service)?;
                 crate::compose::parse_check(&content)?;
                 Self::enforce_create_domain(
-                    claims.scope.as_ref().and_then(|s| s.create_domain.as_deref()),
+                    claims
+                        .scope
+                        .as_ref()
+                        .and_then(|s| s.create_domain.as_deref()),
                     &content,
                 )?;
                 if content.len() > MAX_FILE_WRITE {
@@ -2078,8 +2108,12 @@ impl AgentCore {
                 // in addition to the configured floor.
                 if let Some(u) = &pre {
                     if let Some(p) = crate::api::services::effective_policy_for_user(&cfg, u) {
-                        let violations =
-                            crate::policy::validate_compose_in(&content, &p, base.as_deref());
+                        let violations = crate::policy::validate_compose_in_runtime(
+                            &content,
+                            &p,
+                            base.as_deref(),
+                            &crate::runtime::denied_socket_sources(&cfg),
+                        );
                         if !violations.is_empty() {
                             let msg = violations
                                 .iter()
@@ -2140,12 +2174,7 @@ impl AgentCore {
                 let extra_env: serde_json::Map<String, serde_json::Value> = b
                     .extra_env
                     .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            serde_json::Value::String(backup_secret_view(v)),
-                        )
-                    })
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(backup_secret_view(v))))
                     .collect();
                 Ok(serde_json::json!({
                     "enabled": b.enabled,
@@ -2300,7 +2329,8 @@ impl AgentCore {
                     other => bail!("compose action '{other}' not allowed"),
                 }
                 let svc = svc_ops::get_service(&cfg, &service)?;
-                let (prog, mut argv) = compose_argv(&cfg.docker.compose_command, &[]);
+                let compose_cmd = crate::runtime::compose_command(&cfg);
+                let mut argv = compose_cmd.iter().skip(1).cloned().collect::<Vec<_>>();
                 argv.push("-f".into());
                 argv.push(
                     svc.compose_path
@@ -2310,9 +2340,11 @@ impl AgentCore {
                         .to_string(),
                 );
                 argv.push(action);
-                let out = tokio::process::Command::new(&prog)
+                let env = crate::runtime::service_compose_env(&cfg, &self.host, &svc.meta).await?;
+                let out = tokio::process::Command::new(&compose_cmd[0])
                     .args(&argv)
                     .current_dir(&svc.dir)
+                    .envs(env)
                     .output()
                     .await?;
                 Ok(serde_json::json!(format!(
@@ -2354,7 +2386,12 @@ impl AgentCore {
     ) -> Result<()> {
         Self::require_feature(user, user.features.edit_compose, "edit_compose")?;
         if let Some(p) = crate::api::services::effective_policy_for_user(cfg, user) {
-            let violations = crate::policy::validate_compose_in(content, &p, Some(base_dir));
+            let violations = crate::policy::validate_compose_in_runtime(
+                content,
+                &p,
+                Some(base_dir),
+                &crate::runtime::denied_socket_sources(cfg),
+            );
             if !violations.is_empty() {
                 let msg = violations
                     .iter()
@@ -2408,10 +2445,7 @@ impl AgentCore {
             service: service.to_string(),
             path: path.to_string(),
             len,
-            create_domain: claims
-                .scope
-                .as_ref()
-                .and_then(|s| s.create_domain.clone()),
+            create_domain: claims.scope.as_ref().and_then(|s| s.create_domain.clone()),
         })
     }
 
@@ -2458,10 +2492,8 @@ impl AgentCore {
                 staged.abort();
                 return Err(e);
             }
-            if let Err(e) = Self::enforce_create_domain(
-                pending.create_domain.as_deref(),
-                &content,
-            ) {
+            if let Err(e) = Self::enforce_create_domain(pending.create_domain.as_deref(), &content)
+            {
                 staged.abort();
                 return Err(e);
             }
@@ -2820,7 +2852,7 @@ impl AgentCore {
         match verb {
             ExecVerb::Compose { service, op } => {
                 let svc = svc_ops::get_service(cfg, service)?;
-                let item = self.compose_item(cfg, &svc, op)?;
+                let item = self.compose_item(cfg, &svc, op).await?;
                 Ok(exec::run_steps(item, HashMap::new(), tx.clone(), eid.to_string()).await)
             }
             ExecVerb::SectionItem {
@@ -2952,8 +2984,12 @@ impl AgentCore {
                         let base = svc.compose_path.parent().map(|p| p.to_path_buf());
                         if let Some(p) = crate::api::services::effective_policy_for_user(cfg, user)
                         {
-                            let violations =
-                                crate::policy::validate_compose_in(&compose, &p, base.as_deref());
+                            let violations = crate::policy::validate_compose_in_runtime(
+                                &compose,
+                                &p,
+                                base.as_deref(),
+                                &crate::runtime::denied_socket_sources(cfg),
+                            );
                             if !violations.is_empty() {
                                 let msg = violations
                                     .iter()
@@ -3049,13 +3085,21 @@ impl AgentCore {
             } => {
                 crate::compose::parse_check(compose)?;
                 Self::enforce_create_domain(
-                    claims.scope.as_ref().and_then(|s| s.create_domain.as_deref()),
+                    claims
+                        .scope
+                        .as_ref()
+                        .and_then(|s| s.create_domain.as_deref()),
                     compose,
                 )?;
                 // caller's per-user policy + restrictions, then the floor
                 if let Some(p) = crate::api::services::effective_policy_for_user(cfg, user) {
                     let base = Path::new(&cfg.paths.services_root).join(name);
-                    let violations = crate::policy::validate_compose_in(compose, &p, Some(&base));
+                    let violations = crate::policy::validate_compose_in_runtime(
+                        compose,
+                        &p,
+                        Some(&base),
+                        &crate::runtime::denied_socket_sources(cfg),
+                    );
                     if !violations.is_empty() {
                         let msg = violations
                             .iter()
@@ -3118,13 +3162,24 @@ impl AgentCore {
                 let svc = svc_ops::get_service(cfg, name)?;
                 let mut script = String::new();
                 if *down {
-                    let (prog, argv) = compose_argv(&cfg.docker.compose_command, &[]);
+                    let mut argv = crate::runtime::compose_command(cfg);
+                    argv.extend([
+                        "-f".into(),
+                        svc.compose_path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .to_string(),
+                        "down".into(),
+                    ]);
+                    let env =
+                        crate::runtime::service_compose_env(cfg, &self.host, &svc.meta).await?;
+                    let compose_line = crate::runtime::shell_command(&argv, &env);
                     // best-effort: an invalid compose file must not block deletion
                     script += &format!(
-                        "cd {} && {} {} down || true; ",
+                        "cd {} && {} || true; ",
                         sq(&svc.dir.to_string_lossy()),
-                        prog,
-                        argv.join(" ")
+                        compose_line
                     );
                 }
                 let uname = format!("{}.service", svc.name);
@@ -3221,32 +3276,45 @@ impl AgentCore {
             }
             ExecVerb::ImageLoad { path } => {
                 // Authorization ran in precheck_exec (push_images feature).
-                let item = host_shell_item_for(
-                    cfg,
-                    shell_item("docker load", &format!("docker load -i {}", sq(path)), "."),
+                let mut load_argv = crate::runtime::cli_command(cfg);
+                load_argv.extend(["load".into(), "-i".into(), path.clone()]);
+                let load_cmd = crate::runtime::shell_command(
+                    &load_argv,
+                    &crate::runtime::cli_environment(cfg),
                 );
+                let item =
+                    host_shell_item_for(cfg, shell_item("runtime image load", &load_cmd, "."));
                 Ok(exec::run_steps(item, HashMap::new(), tx.clone(), eid.to_string()).await)
             }
         }
     }
 
     /// docker compose action as argv (no shell) with work_dir = service dir.
-    fn compose_item(&self, cfg: &AppConfig, svc: &Service, op: &ComposeOp) -> Result<CommandItem> {
+    /// Rootless per-service users get their own socket via DOCKER_HOST.
+    async fn compose_item(
+        &self,
+        cfg: &AppConfig,
+        svc: &Service,
+        op: &ComposeOp,
+    ) -> Result<CommandItem> {
         let compose_file = svc
             .compose_path
             .file_name()
             .unwrap()
             .to_string_lossy()
             .to_string();
-        let (prog, base) = compose_argv(&cfg.docker.compose_command, &[]);
+        let argv = crate::runtime::compose_command(cfg);
+        let prog = argv.first().cloned().unwrap_or_else(|| "docker".into());
+        let env = crate::runtime::service_compose_env(cfg, &self.host, &svc.meta).await?;
         let mk = |extra: &[&str]| {
-            let mut a = base.clone();
+            let mut a = argv.iter().skip(1).cloned().collect::<Vec<_>>();
             a.push("-f".into());
             a.push(compose_file.clone());
             a.extend(extra.iter().map(|s| s.to_string()));
             CommandDefinition {
                 program: prog.clone(),
                 args: a.iter().map(|s| arg(s)).collect(),
+                env: env.clone(),
             }
         };
         let (title, seq) = match op {
@@ -3374,16 +3442,19 @@ impl AgentCore {
             .replace("{unit}", unit)
             .replace("{service}", &service);
         let subst = |s: &str| s.replace("${unit}", unit).replace("${service}", &service);
-        let compose = cfg.docker.compose_command.join(" ");
+        let mut compose_argv = crate::runtime::compose_command(cfg);
+        compose_argv.push("pull".into());
+        let compose =
+            crate::runtime::shell_command(&compose_argv, &crate::runtime::compose_environment(cfg));
         let steps: Vec<CommandDefinition> = match cmddef {
             SystemdCommand::DockerComposePull { .. } => vec![cmd(
                 "bash",
-                &["-c", &format!("cd {} && {compose} pull", sq(&work_dir))],
+                &["-c", &format!("cd {} && {}", sq(&work_dir), compose)],
             )],
             SystemdCommand::DockerComposePullRestart { .. } => vec![
                 cmd(
                     "bash",
-                    &["-c", &format!("cd {} && {compose} pull", sq(&work_dir))],
+                    &["-c", &format!("cd {} && {}", sq(&work_dir), compose)],
                 ),
                 cmd("systemctl", &["restart", unit]),
             ],
@@ -3393,6 +3464,7 @@ impl AgentCore {
                 vec![CommandDefinition {
                     program: prog,
                     args: argv.iter().map(|s| arg(s)).collect(),
+                    env: HashMap::new(),
                 }]
             }
         };
@@ -3466,7 +3538,12 @@ impl AgentCore {
             .as_deref()
             .unwrap_or(&cfg.security.default_policy);
         if let Some(policy) = crate::api::services::resolve_policy(cfg, Some(floor)) {
-            let violations = crate::policy::validate_compose_in(compose, &policy, base_dir);
+            let violations = crate::policy::validate_compose_in_runtime(
+                compose,
+                &policy,
+                base_dir,
+                &crate::runtime::denied_socket_sources(cfg),
+            );
             if !violations.is_empty() {
                 bail!("compose violates default policy: {violations:?}");
             }
@@ -3589,7 +3666,10 @@ fn backup_secret_patch_opt(
 
 /// Merge `extra_env` from a UI patch: "***" / empty keeps the stored
 /// value, null removes the key, anything else sets it.
-fn apply_backup_extra_env(b: &mut crate::config::BackupConfig, v: &serde_json::Value) -> Result<()> {
+fn apply_backup_extra_env(
+    b: &mut crate::config::BackupConfig,
+    v: &serde_json::Value,
+) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("backup.extra_env must be an object"))?;

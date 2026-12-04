@@ -510,14 +510,7 @@ async fn token_login_respects_browser_login_flag() {
         let app = h.app.clone();
         let admin = admin.clone();
         async move {
-            let (_, _, j) = call(
-                &app,
-                "POST",
-                "/api/auth/token",
-                Some(&admin),
-                Some(body),
-            )
-            .await;
+            let (_, _, j) = call(&app, "POST", "/api/auth/token", Some(&admin), Some(body)).await;
             j.pointer("/data/token")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -543,7 +536,12 @@ async fn token_login_respects_browser_login_flag() {
     let ok_tok = mint(serde_json::json!({"ttl_minutes": 30})).await;
     let (st, _, j) = token_login(&h.app, &ok_tok).await;
     assert_eq!(st, StatusCode::OK, "default token login failed: {j}");
-    let jwt = j.pointer("/data/token").unwrap().as_str().unwrap().to_string();
+    let jwt = j
+        .pointer("/data/token")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
     let (st, _, _) = call(&h.app, "GET", "/api/auth/me", Some(&jwt), None).await;
     assert_eq!(st, StatusCode::OK);
 
@@ -592,7 +590,12 @@ async fn service_scoped_token_keeps_operator_role() {
         Some(serde_json::json!({"ttl_minutes": 30, "services": ["svc_a"]})),
     )
     .await;
-    let t = j.pointer("/data/token").unwrap().as_str().unwrap().to_string();
+    let t = j
+        .pointer("/data/token")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
     let (_, _, me) = call(&h.app, "GET", "/api/auth/me", Some(&t), None).await;
     let roles = me
         .pointer("/data/roles")
@@ -620,14 +623,7 @@ async fn scoped_token_cross_service_file_reads() {
         let app = h.app.clone();
         let parent = parent.to_string();
         async move {
-            let (_, _, j) = call(
-                &app,
-                "POST",
-                "/api/auth/token",
-                Some(&parent),
-                Some(body),
-            )
-            .await;
+            let (_, _, j) = call(&app, "POST", "/api/auth/token", Some(&parent), Some(body)).await;
             j.pointer("/data/token")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -696,14 +692,7 @@ async fn scoped_token_cross_service_file_reads() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "cross-service write allowed");
-    let (st, _, _) = call(
-        &h.app,
-        "GET",
-        "/api/services/svc_b",
-        Some(&reader),
-        None,
-    )
-    .await;
+    let (st, _, _) = call(&h.app, "GET", "/api/services/svc_b", Some(&reader), None).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "service detail leaked");
 
     // a child of an unflagged token cannot gain the flag
@@ -1459,7 +1448,10 @@ async fn command_run_requires_feature_and_role() {
     // history names the item and carries the rendered command — not the
     // bare "command 0/0" index pair
     let hist = h.state.exec.history();
-    let e = hist.iter().find(|e| e.user == "viewer").expect("no execution");
+    let e = hist
+        .iter()
+        .find(|e| e.user == "viewer")
+        .expect("no execution");
     assert_eq!(e.title, "ops / echo");
     let meta = e.meta.as_ref().expect("no execution meta");
     assert_eq!(meta.kind.as_deref(), Some("command"));
@@ -1690,7 +1682,10 @@ async fn backup_global_settings_roundtrip_and_redaction() {
     let (st, _, j) = call(&h.app, "GET", "/api/backup/global", Some(&admin), None).await;
     assert_eq!(st, StatusCode::OK, "{j}");
     assert_eq!(
-        j.pointer("/data/repository_base").unwrap().as_str().unwrap(),
+        j.pointer("/data/repository_base")
+            .unwrap()
+            .as_str()
+            .unwrap(),
         ""
     );
     assert_eq!(

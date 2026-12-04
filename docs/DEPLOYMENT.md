@@ -3,8 +3,8 @@
 ddm is a **single static-ish binary** (`ddm-server`) with the web UI,
 REST API, MCP server, and CLI compiled in. The standard install is
 **bare-metal**: binary + config files + a systemd unit. It runs with
-effective host root by design — it manages host systemd units, docker
-containers, and the service root — so there is no sandbox to speak of
+effective host root by design — it manages host systemd units, container
+resources, and the service root — so there is no sandbox to speak of
 either way; running it in a privileged container adds complexity without
 adding isolation.
 
@@ -50,6 +50,7 @@ cargo build --release -p ddm-server   # web/dist is embedded automatically
 install -m755 target/release/ddm-server /opt/ddm/bin/ddm-server
 cp deploy/bare-metal/config.yaml /etc/ddm/config.yaml
 cp deploy/bare-metal/ddm.service /etc/systemd/system/ddm.service
+# Podman rootful hosts may prefer ddm.podman.service instead.
 # …then the env/users steps from install.sh
 systemctl daemon-reload && systemctl enable --now ddm
 ```
@@ -64,14 +65,16 @@ systemctl daemon-reload && systemctl enable --now ddm
 | `/etc/ddm/ddm.env` | `DDM_JWT_SECRET` etc., mode 0600 |
 | `/var/lib/ddm` | monitor/exec state |
 
-`paths.host_exec: local` makes ddm run `systemctl`, `docker compose`,
-`restic`, `git` etc. directly — they are host binaries, no nsenter.
+`paths.host_exec: local` makes ddm run `systemctl`, the configured
+container runtime/compose provider, `restic`, `git` etc. directly — they
+are host binaries, no nsenter.
 
-## Docker image (optional)
+## Container image (optional)
 
-For hosts where you prefer `docker compose up`, an image
+For hosts where you prefer a containerized ddm, an image
 `ulikoehler/ddm` is published to Docker Hub on every push to `main`
-(amd64+arm64) and can also be built locally with `docker build .`.
+(amd64+arm64) and can also be built locally. Podman can run the same OCI
+image; mount the Podman socket shown below instead of Docker's.
 
 ```yaml
 services:
@@ -97,7 +100,7 @@ services:
 
 | mount | purpose |
 |---|---|
-| `docker.sock` | container listing/logs (bollard) + `docker compose` CLI |
+| runtime socket (`docker.sock` or `podman.sock`) | container listing/logs (bollard-compatible API) + compose/CLI provider |
 | service root (same path both sides) | compose files + `meta.yaml`; generated units and `backup.sh` reference `WorkingDirectory=`/`cd` paths that must be valid **on the host** |
 | `/etc/systemd/system → /host/systemd` | unit files are written here; `systemctl` runs via nsenter on the host |
 | `./data` | config.yaml + users.yaml (hot-reloaded) |
@@ -116,10 +119,174 @@ If the service dir must have different paths inside/outside, set
 
 ## Requirements on the host
 
-- docker + compose (v2 plugin or `docker-compose`)
+- Docker **or** Podman, plus a supported compose provider
+  (`docker compose`, `docker-compose`, or `podman compose`)
 - systemd (for unit management, backup timers, group commands)
 - `restic` (only if `backup.enabled` — resolved via `which` on the host)
 - git (for git clone/pull features)
+
+## Podman
+
+ddm uses Podman's Docker-compatible API socket, so container
+list/inspect/logs/exec/archive operations go through the same client as
+Docker. Compose still runs through a provider command; Podman itself does
+not implement Compose.
+
+### Rootful Podman (bare metal)
+
+1. Enable the Podman API socket on the host:
+
+   ```bash
+   systemctl enable --now podman.socket
+   ```
+
+2. Install a compose provider on the host — either Docker Compose
+   (`docker compose` or `docker-compose`) or Podman's `podman compose`
+   wrapper with `docker-compose`/`podman-compose` underneath.
+
+3. Configure ddm:
+
+   ```yaml
+   runtime:
+     engine: podman
+     socket: /run/podman/podman.sock
+     compose_command: [podman, compose]   # or [docker, compose] / [docker-compose]
+     cli_command: [podman]
+     systemd_dependency: podman.socket
+   ```
+
+   Generated service units get `Requires=podman.socket`/`After=podman.socket`
+   and no `Group=docker`. `DOCKER_HOST`/`CONTAINER_HOST` are set automatically
+   for compose and image-load commands.
+
+### Rootless Podman (bare metal)
+
+Rootless mode is socket-mediated: ddm still runs as root and uses systemd
+system units, but generated units run the compose provider as the
+configured user and talk to that user's Podman socket.
+
+1. As the service user, enable the user socket/service:
+
+   ```bash
+   systemctl --user enable --now podman.socket
+   loginctl enable-linger podmanuser   # keep the user manager/socket available
+   ```
+
+2. Install `docker-compose` or Docker Compose (`docker compose`) for that
+   user/host. Do **not** use `podman`/`podman-compose` here: run as root it
+   would address rootful Podman storage instead of the user's socket.
+
+3. Configure ddm:
+
+   ```yaml
+   runtime:
+     engine: podman
+     mode: rootless
+     user: podmanuser
+     socket: /run/user/1000/podman/podman.sock   # use the user's actual uid
+     compose_command: [docker-compose]          # or [docker, compose]
+     cli_command: [docker]
+     # systemd_dependency: ""                    # optional explicit dependency
+   ```
+
+   Generated units get `User=podmanuser`, no docker group, no default
+   `Requires=`, and `DOCKER_HOST`/`CONTAINER_HOST` pointing at the user
+   socket. Rootless bind mounts still follow the user's subordinate UID
+   ranges; ensure service directories are readable by `user` (and writable
+   only where the workload needs it).
+
+#### Multiple rootless users (per-service isolation)
+
+Different services can live in different users' Podman storage. Each user
+needs the same one-time host setup as above — `ddm-server runtime-user
+ensure <name>` performs the linger + `podman.socket` steps idempotently
+once the account exists:
+
+```bash
+# one-time per user (uid/subuid ownership stays an explicit admin decision)
+useradd --system -M -s /usr/sbin/nologin alice
+# ensure /etc/subuid + /etc/subgid ranges for alice (useradd may not add them)
+
+# add to config.yaml
+runtime:
+  users:
+    - user: alice
+      # socket: /run/user/1001/podman/podman.sock   # optional explicit path
+
+# then provision (linger + systemctl --user enable --now podman.socket)
+ddm-server runtime-user ensure alice
+ddm-server runtime-user socket alice   # prints the resolved socket path
+```
+
+Assign a service by writing `meta.yaml` in its service dir:
+
+```yaml
+runtime_user: alice
+# runtime_socket: /run/custom/podman.sock   # optional absolute override
+```
+
+`runtime_user` must be `runtime.user` or a `runtime.users` entry — anything
+else is rejected when the meta is written and again at execution time
+(fail closed, since the agent runs as root). DDM routes that service's
+compose actions, generated unit (`User=` + per-user `DOCKER_HOST`),
+container logs/exec/archive/volumes, and backup script to the user's
+socket; `/api/health` reports per-user availability under
+`runtime.users`.
+
+Notes:
+
+- In the **containerized** deployment every user socket used must be
+  bind-mounted into the ddm container at the same path
+  (`/run/user/<uid>/podman/podman.sock`), since compose actions run
+  in-container. Host-side paths (units, backup scripts, service delete)
+  always use the real host path.
+- Registry credentials are per-user (`~/.docker/config.json` or
+  `podman login`); `image load`/registry imports still target the primary
+  `runtime.socket` only.
+- Service directories should be readable by each assigned user; compose
+  writes (`.env`, bind sources) need write access where the workload
+  requires it.
+
+### Containerized ddm on Podman
+
+Run the same image under Podman and mount the socket at the same path used
+in `runtime.socket`:
+
+```yaml
+services:
+  ddm:
+    image: ulikoehler/ddm:latest
+    # podman run --pid=host --privileged ...
+    volumes:
+      - /run/podman/podman.sock:/run/podman/podman.sock   # rootful
+      # - /run/user/1000/podman/podman.sock:/run/user/1000/podman/podman.sock  # rootless
+      # - /run/user/1001/podman/podman.sock:/run/user/1001/podman/podman.sock  # per-user (repeat per runtime.users entry)
+      - /opt/services:/opt/services
+      - /etc/systemd/system:/host/systemd
+      - ./data:/etc/ddm
+      - ./data-state:/var/lib/ddm
+```
+
+Use the same `runtime:` config as bare metal. For the container image,
+`[docker, compose]` and `[docker]` are convenient providers because the
+image already ships the Docker-compatible CLI; `podman` is also installed
+for `podman compose`/`CONTAINER_HOST` workflows.
+
+### Runtime smoke test
+
+`GET /api/health` returns a non-secret `runtime` object (`engine`, `mode`,
+`available`, `probe`, configured compose/CLI argv, and systemd dependency).
+The e2e suite includes `85-runtime-health.mjs`; point it at a Podman-backed
+ddm and assert the matrix entry point:
+
+```bash
+DDM_URL=http://localhost:8080 DDM_USER=admin DDM_PASS=... \
+DDM_EXPECT_RUNTIME=podman DDM_EXPECT_RUNTIME_MODE=rootless \
+npm test --prefix e2e
+```
+
+For rootful Podman use `DDM_EXPECT_RUNTIME_MODE=rootful` (or omit the mode
+assertion). Docker CI runs the same test with `DDM_EXPECT_RUNTIME=docker`.
 
 ## Exposing the UI through a reverse proxy
 

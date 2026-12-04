@@ -3,7 +3,7 @@
 ```
 ┌──────────────────────────── ddm container (privileged, pid:host) ─┐
 │  axum HTTP/WS  →  handlers → auth/permission checks → core        │
-│    ├─ docker socket (bollard)  ← containers, logs, health          │
+│    ├─ runtime socket (bollard) ← containers, logs, health          │
 │    ├─ compose CLI              ← pull/up/down… in service dirs     │
 │    ├─ HostExec (nsenter -t 1)  ← systemctl/journalctl/restic       │
 │    ├─ SharedConfig (notify)    ← config.yaml hot reload            │
@@ -12,7 +12,7 @@
 │    ├─ Monitor                  ← health loops + log watchers       │
 │    └─ AuditLog                 ← in-memory ring + tracing          │
 └───────────────────────────────────────────────────────────────────┘
-        ↓ docker.sock          ↓ nsenter               ↓ /host/systemd
+        ↓ runtime.sock        ↓ nsenter               ↓ /host/systemd
    host containers        host systemctl etc.      host unit files
 ```
 
@@ -25,11 +25,12 @@
 | `permissions` | service access matchers (exact/glob/regex, ordered), name validation, feature checks |
 | `auth` | JWT issue/verify (`JwtKeys` with rotation), `AuthUser` extractor |
 | `hostexec` | `HostExec` trait + `NsenterExec` / `LocalExec` / `MockExec` |
-| `docker` | `DockerApi` trait + `BollardDocker` / `MockDocker`, `compose_argv` |
+| `docker` | `DockerApi` trait + `BollardDocker` / `MockDocker`, runtime probe |
+| `runtime` | runtime-aware compose/CLI argv, environment, and shell rendering |
 | `services` | service discovery under `services_root`, `meta.yaml` load/save |
 | `exec` | `ExecutionManager`: runs command sequences, streams `ServerMessage`s over broadcast channels, keeps history |
 | `policy` | compose security validation → `PolicyViolation[]` |
-| `systemd` | TechOverflow unit template, resolve compose bin on host, `UnitCheckReport`, group/journal helpers |
+| `systemd` | TechOverflow unit template, runtime-aware unit rendering/checks, `UnitCheckReport`, group/journal helpers |
 | `logs` | server-side `LogFilter` → `CompiledFilter` pipeline |
 | `compose` | read/write compose atomically, template rendering, parse check |
 | `audit` | ring buffer of mutations |

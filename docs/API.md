@@ -49,7 +49,7 @@ headers) — prefer `?ticket=` with a single-use ticket from
 | POST | `/api/services/{name}/unit/regenerate` | `{enable?, start?}` — re-render template + write |
 
 Unit issue codes: `missing`, `not_enabled`, `inactive`, `workdir_mismatch`,
-`compose_mismatch`, `content_drift`, `docker_dep_missing`, `invalid_unit`,
+`compose_mismatch`, `content_drift`, `runtime_dep_missing`, `invalid_unit`,
 `check_error`.
 
 ## Backup
@@ -233,7 +233,7 @@ Unit names must match a configured group's `unit_regex` (admins bypass).
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/api/health` | unauthenticated liveness |
+| GET | `/api/health` | unauthenticated liveness + non-secret `runtime` capability summary (includes per-rootless-user `users` availability when `runtime.users` is configured) |
 | GET | `/api/config` | admin; effective config with secrets redacted |
 | GET | `/api/config/status` | last reload `{ok, error, at}` |
 | GET | `/api/policy` | caller's effective compose policy |

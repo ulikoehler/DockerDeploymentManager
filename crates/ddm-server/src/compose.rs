@@ -182,10 +182,8 @@ fn extract_hostnames(text: &str, out: &mut Vec<String>) {
     use std::sync::OnceLock;
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}",
-        )
-        .unwrap()
+        regex::Regex::new(r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}")
+            .unwrap()
     });
     for m in re.find_iter(text) {
         out.push(m.as_str().to_lowercase());

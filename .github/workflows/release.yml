@@ -63,6 +63,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/ddm-server" "$stage/ddm-server"
           cp deploy/bare-metal/config.yaml "$stage/config.yaml"
           cp deploy/bare-metal/ddm.service "$stage/ddm.service"
+          cp deploy/bare-metal/ddm.podman.service "$stage/ddm.podman.service"
           cp deploy/bare-metal/install.sh "$stage/install.sh"
           chmod +x "$stage/install.sh"
           tar -czf "${stage}.tar.gz" "$stage"

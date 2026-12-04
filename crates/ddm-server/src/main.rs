@@ -20,6 +20,7 @@ mod permissions;
 mod policy;
 mod protocol;
 mod registry;
+mod runtime;
 mod services;
 mod systemd;
 mod tarops;
@@ -72,6 +73,9 @@ async fn main() -> anyhow::Result<()> {
         cli::Commands::CheckConfig => cli::run_check_config(&config_path),
         cli::Commands::UnitTemplate { name, dir } => {
             cli::run_unit_template(&config_path, name, dir)
+        }
+        cli::Commands::RuntimeUser { cmd } => {
+            cli::run_runtime_user_command(&config_path, cmd).await
         }
     }
 }
@@ -246,14 +250,109 @@ async fn build_core(
 ) -> anyhow::Result<Arc<agent::AgentCore>> {
     let cfg = shared.get().await;
     let host = hostexec::build(cfg.paths.host_exec, cfg.paths.nsenter_target);
-    let docker: Arc<dyn docker::DockerApi> =
-        match docker::BollardDocker::from_socket(&cfg.docker.socket) {
-            Ok(d) => Arc::new(d),
+    let mut runtime_probe = None;
+    let mut runtime_probe_error = None;
+    let docker: Arc<dyn docker::DockerApi> = match docker::BollardDocker::from_socket(
+        &cfg.runtime_socket(),
+    ) {
+        Ok(d) => match d.probe().await {
+            Ok(probe) => {
+                info!(
+                    "container runtime: engine={} version={:?} api={:?} min_api={:?}",
+                    probe.engine, probe.version, probe.api_version, probe.min_api_version
+                );
+                match (cfg.runtime.engine, probe.engine.as_str()) {
+                        (config::RuntimeEngine::Podman, "podman")
+                        | (config::RuntimeEngine::Docker, "docker")
+                        | (_, "unknown") => {}
+                        (engine, actual) => warn!(
+                            "runtime.engine={engine:?} but socket reports engine={actual}; check runtime.socket"
+                        ),
+                    }
+                runtime_probe = Some(probe);
+                Arc::new(d)
+            }
             Err(e) => {
-                warn!("docker socket unavailable ({e:#}); docker features disabled");
+                let msg = format!("{e:#}");
+                warn!("container runtime socket unavailable ({msg}); container features disabled");
+                runtime_probe_error = Some(msg);
                 Arc::new(docker::MockDocker::default())
             }
-        };
+        },
+        Err(e) => {
+            let msg = format!("{e:#}");
+            warn!("container runtime socket unavailable ({msg}); container features disabled");
+            runtime_probe_error = Some(msg);
+            Arc::new(docker::MockDocker::default())
+        }
+    };
+
+    // Rootless Podman multi-user: build one client per allowlisted
+    // `runtime.users` entry and route DockerApi calls by service meta.
+    // Docker/rootful keep the single client — this block never runs for them.
+    let mut runtime_users: Vec<serde_json::Value> = Vec::new();
+    let docker: Arc<dyn docker::DockerApi> = if cfg.runtime.mode == config::RuntimeMode::Rootless
+        && cfg.runtime.engine == config::RuntimeEngine::Podman
+        && !cfg.runtime.users.is_empty()
+    {
+        let primary_user = cfg.runtime.user.clone().unwrap_or_default();
+        runtime_users.push(serde_json::json!({
+            "user": primary_user,
+            "available": runtime_probe.is_some(),
+            "engine": runtime_probe.as_ref().map(|p| p.engine.clone()),
+            "error": runtime_probe_error.clone(),
+        }));
+        let mut extras: Vec<(String, Arc<dyn docker::DockerApi>)> = Vec::new();
+        for u in &cfg.runtime.users {
+            let mut status = serde_json::json!({"user": u.user});
+            let mut client: Option<Arc<dyn docker::DockerApi>> = None;
+            match crate::runtime::user_socket(&cfg, &host, &u.user, None).await {
+                Ok(sock) => match docker::BollardDocker::from_socket(&sock) {
+                    Ok(d) => match d.probe().await {
+                        Ok(p) => {
+                            info!(
+                                "runtime user '{}': engine={} version={:?}",
+                                u.user, p.engine, p.version
+                            );
+                            status["available"] = serde_json::json!(true);
+                            status["engine"] = serde_json::json!(p.engine);
+                            client = Some(Arc::new(d));
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            warn!("runtime user '{}': socket probe failed ({msg})", u.user);
+                            status["available"] = serde_json::json!(false);
+                            status["error"] = serde_json::json!(msg);
+                        }
+                    },
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        warn!("runtime user '{}': cannot connect ({msg})", u.user);
+                        status["available"] = serde_json::json!(false);
+                        status["error"] = serde_json::json!(msg);
+                    }
+                },
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    warn!("runtime user '{}': cannot resolve socket ({msg})", u.user);
+                    status["available"] = serde_json::json!(false);
+                    status["error"] = serde_json::json!(msg);
+                }
+            }
+            if let Some(c) = client {
+                extras.push((u.user.clone(), c));
+            }
+            runtime_users.push(status);
+        }
+        Arc::new(docker::RoutedDocker::new(
+            docker,
+            &primary_user,
+            extras,
+            cfg.paths.services_root.clone().into(),
+        ))
+    } else {
+        docker
+    };
     let secret = load_secret(&cfg.server.jwt_secret_env);
     let pepper = load_pepper(&cfg.security);
     let gitsync = Arc::new(gitsync::Gitsync::new());
@@ -273,6 +372,8 @@ async fn build_core(
         gitsync.clone(),
         &audit_path,
     )?);
+    core.set_runtime_probe(runtime_probe, runtime_probe_error);
+    core.set_runtime_users(runtime_users);
     drop(cfg);
 
     // The monitor lives inside the agent — it touches docker/systemd.

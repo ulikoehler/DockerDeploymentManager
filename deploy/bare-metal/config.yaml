@@ -18,6 +18,16 @@ docker:
   socket: /var/run/docker.sock
   compose_command: [docker, compose]
 
+# Podman example (uncomment and adjust):
+# runtime:
+#   engine: podman
+#   socket: /run/podman/podman.sock       # rootful; use /run/user/<uid>/podman/podman.sock + mode: rootless for rootless
+#   compose_command: [podman, compose]   # rootless should use [docker-compose] or [docker, compose]
+#   cli_command: [podman]                # rootless should use [docker]
+#   mode: rootful                        # rootless requires user + socket and a docker-compatible provider
+#   user: podmanuser                     # required for mode: rootless
+#   systemd_dependency: podman.socket    # rootless normally omits this
+
 webdav:                          # file surface at /dav (see docs/API.md)
   enabled: false                 # off by default: a second write path into the service dirs
   max_upload_bytes: 536870912    # largest single PUT

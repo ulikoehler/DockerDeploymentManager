@@ -17,6 +17,41 @@ docker:
   socket: /var/run/docker.sock
   compose_command: [docker, compose]
 
+# Container runtime selection. Docker is the default and the `docker:`
+# section above remains authoritative for it. For Podman, prefer this
+# `runtime:` section; Podman defaults are used for omitted fields.
+#
+# Rootful Podman (system Podman socket):
+# runtime:
+#   engine: podman
+#   socket: /run/podman/podman.sock
+#   compose_command: [podman, compose]   # or [docker, compose] / [docker-compose]
+#   cli_command: [podman]
+#   systemd_dependency: podman.socket    # generated units require the socket
+#
+# Rootless Podman (per-user socket; compose runs as `user` in generated
+# units and Docker-compatible providers receive DOCKER_HOST automatically):
+# runtime:
+#   engine: podman
+#   mode: rootless
+#   user: podmanuser                     # must own /run/user/<uid>/podman/podman.sock
+#   socket: /run/user/1000/podman/podman.sock
+#   compose_command: [docker-compose]    # or [docker, compose]
+#   cli_command: [docker]
+#   # systemd_dependency: ""             # no fixed system dependency by default
+#   # unit_user: podmanuser              # defaults to `user` for rootless
+#   # compose_env:                       # extra env for compose/backup scripts
+#   #   COMPOSE_PROJECT_NAME: example
+#   # users:                             # extra OS users services may be
+#   #   - user: alice                    # assigned to via meta.yaml
+#   #     socket: /run/user/1001/podman/podman.sock   # optional; derived
+#   #                                   # from `id -u` when omitted
+#
+# Per-service assignment (meta.yaml in the service dir):
+#   runtime_user: alice        # must be `user` or a runtime.users entry
+#   runtime_socket: /path/podman.sock  # optional override; must end in
+#                                    # podman.sock/docker.sock
+
 webdav:                          # file surface at /dav (see docs/API.md)
   enabled: false                 # off by default: a second write path into the service dirs
   max_upload_bytes: 536870912    # largest single PUT

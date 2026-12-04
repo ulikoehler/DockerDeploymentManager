@@ -46,8 +46,83 @@ webdav:
 
 | key | default | notes |
 |---|---|---|
-| `socket` | `/var/run/docker.sock` | |
-| `compose_command` | `[docker, compose]` | in-container compose invocation |
+| `socket` | `/var/run/docker.sock` | Docker API socket; ignored when `runtime.engine: podman` unless `runtime.socket` is unset and no Podman default applies |
+| `compose_command` | `[docker, compose]` | Docker compose invocation; ignored for Podman unless copied into `runtime.compose_command` |
+
+### `runtime`
+
+Container-runtime selection. Docker is the default, so existing configs do
+not need this section. Podman is used through its Docker-compatible API
+socket; the same container operations (list/inspect/logs/exec/archive) work
+for both engines.
+
+| key | default | notes |
+|---|---|---|
+| `engine` | `docker` | `docker` or `podman` |
+| `socket` | Docker: `docker.socket`; Podman rootful: `/run/podman/podman.sock`; rootless: required | API socket used by the container client |
+| `compose_command` | Docker: `docker.compose_command`; Podman rootful: `[podman, compose]`; Podman rootless: `[docker-compose]` | argv for compose actions, generated units, backups, and custom compose commands |
+| `compose_env` | `{}` | extra environment for compose invocations, generated units, and backup scripts |
+| `cli_command` | `[docker]` / Podman rootful `[podman]` / rootless `[docker]` | argv for runtime CLI operations such as registry image load |
+| `mode` | `rootful` | `rootful` or `rootless` (rootless currently means socket-mediated Podman) |
+| `user` | — | required for `mode: rootless`; the user that owns the rootless socket and generated unit `User=` |
+| `systemd_dependency` | Docker `docker.service`; Podman rootful `podman.socket`; rootless none | `Requires=`/`After=` unit for generated services and backup units; `""` omits it |
+| `unit_user` / `unit_group` | `root` / Docker `docker`, Podman none (rootless Podman: `user`) | generated unit `User=`/`Group=` overrides; `""` omits the line |
+| `users` | `[]` | extra OS users a service may be assigned to via `meta.yaml: runtime_user` (rootless Podman only); each entry is `{user, socket?}` — `socket` defaults to `/run/user/<uid>/podman/podman.sock` derived via `id -u` |
+
+For Podman, `DOCKER_HOST` and `CONTAINER_HOST` are derived from
+`runtime.socket` automatically (explicit `compose_env` values win), so
+Docker-compatible providers can be used against the Podman socket.
+
+Rootful Podman example:
+
+```yaml
+runtime:
+  engine: podman
+  socket: /run/podman/podman.sock
+  compose_command: [podman, compose]   # or [docker, compose] / [docker-compose]
+  cli_command: [podman]
+  systemd_dependency: podman.socket
+```
+
+Rootless Podman example (the socket is the user's `podman system service`
+endpoint; generated units run compose as `user`):
+
+```yaml
+runtime:
+  engine: podman
+  mode: rootless
+  user: podmanuser
+  socket: /run/user/1000/podman/podman.sock
+  compose_command: [docker-compose]    # or [docker, compose]
+  cli_command: [docker]
+  # systemd_dependency: ""             # optional explicit system dependency
+```
+
+`mode: rootless` requires `user`, an explicit `socket`, Docker-compatible
+`compose_command`/`cli_command` (`docker compose`, `docker-compose`, or
+`docker`), and `unit_user` either unset or equal to `user`. A Podman CLI
+provider would address rootful storage when run by the root agent, so it is
+rejected for rootless mode.
+
+#### Per-service runtime users (rootless Podman)
+
+With `mode: rootless`, individual services can live in a different user's
+Podman storage by setting fields in the service's `meta.yaml`:
+
+```yaml
+runtime_user: alice          # OS user; must be `runtime.user` or a
+                             # `runtime.users` entry — anything else is
+                             # rejected (fail closed)
+runtime_socket: /run/.../podman.sock   # optional override; must be absolute
+                                       # and end in podman.sock/docker.sock
+```
+
+DDM then routes that service's compose actions, generated systemd unit
+(`User=` + `DOCKER_HOST`), container API calls (logs/exec/archive/volumes),
+and backup script at the assigned user's socket. Services without
+`runtime_user` use `runtime.user` as before. Provision a user with
+`ddm-server runtime-user ensure <name>` (see DEPLOYMENT.md); create the OS
+account and subuid/subgid ranges out of band first.
 
 ### `logging`
 
@@ -68,7 +143,7 @@ A `ComposePolicy` (all keys optional, strict defaults):
 ```yaml
 deny_privileged: true            # no privileged: true
 deny_host_namespaces: true       # no network_mode: host, pid: host, ipc/uts/cgroup host, service:/container: modes
-deny_docker_socket: true         # no /var/run/docker.sock mounts
+deny_docker_socket: true         # no Docker/Podman socket mounts, incl. runtime.socket
 deny_devices: true               # no devices:
 deny_root_user: false            # deny `user: root`/`user: "0"`
 deny_isolation_overrides: true   # no userns_mode/cgroup_parent/security_opt overrides
@@ -119,8 +194,8 @@ Template substitutions: `{service}`, `{dir}` (host dir), `${var}` and
 
 | key | default | notes |
 |---|---|---|
-| `unit_template` | built-in | path to a custom template ({service} {dir} {compose_file} {compose_bin}) |
-| `compose_binary` | `auto` | `docker-compose` first, then `docker compose`; or an explicit binary |
+| `unit_template` | built-in | path to a custom template; placeholders: `{service}` `{dir}` `{compose_file}` `{compose_bin}` `{runtime_dependency}` `{unit_user_line}` `{unit_group_line}` `{compose_env_lines}` |
+| `compose_binary` | `auto` | legacy override for generated units: `auto` probes the configured runtime (`docker-compose`/`docker compose` for Docker, `podman compose`/Docker-compatible providers for Podman); or an explicit command |
 | `daemon_reload_after_change` | `true` | |
 | `groups` | `[]` | see below |
 
