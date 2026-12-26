@@ -65,8 +65,8 @@ optionally `restic` for backups.
   policies. Manageable via API, web UI, and an offline in-container CLI
   (`ddm-server user …`).
 - **Agent tokens** — scoped, time-limited bearer tokens for MCP/REST
-  automation; alternatively Ed25519 public-key-bound grants that hand out no
-  reusable secret and are activated by one-time challenge signatures.
+  automation; alternatively OpenSSH public-key-bound grants (Ed25519, RSA,
+  or ECDSA) that hand out no reusable secret and are activated by one-time challenge signatures.
 - **GitOps** — mirror a git repo into the service root/config dir via
   webhook (HMAC/GitLab-token verified) or interval pull; optional opt-in
   push-back of local changes.
@@ -115,7 +115,7 @@ install path). For Podman, mount the Podman socket and configure
 ```
 crates/ddm-server/   Rust backend (axum, bollard, tokio)
 web/                 Lit + TypeScript web UI (esbuild → web/dist)
-python/              ddm_client package + `ddm` CLI (httpx, websockets)
+python/              ddm_client package, `ddm-client` CLI/executable
 examples/            hello-world service, pg-app (backup+monitoring), templates
 docs/                API.md CONFIG.md SECURITY.md DEPLOYMENT.md CLIENT.md
                      BACKUP.md MONITORING.md SERVER_CLI.md ARCHITECTURE.md GITOPS.md
@@ -131,8 +131,9 @@ deploy/bare-metal/   systemd unit + config + install.sh for the standard install
 ```bash
 cargo test                          # backend unit tests
 cargo clippy --workspace            # lint
-cd web && npm install && npm run build && npm run typecheck
-cd python && pip install -e '.[dev]' && pytest
+(cd web && npm install && npm run build && npm run typecheck)
+(cd python && pip install -e '.[dev]' && pytest)
+(cd python && ./build-executable.sh)  # optional: python/dist/ddm-client standalone binary
 docker build -t ddm .
 ```
 

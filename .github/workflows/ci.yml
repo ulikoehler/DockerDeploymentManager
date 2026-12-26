@@ -27,6 +27,9 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install -e '.[dev]' && pytest -q
         working-directory: python
+      - name: Verify standalone ddm-client executable build
+        run: ./build-executable.sh && dist/ddm-client --help >/dev/null
+        working-directory: python
   docker:
     runs-on: ubuntu-latest
     needs: [rust, web]

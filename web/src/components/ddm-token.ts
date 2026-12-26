@@ -251,7 +251,7 @@ export class DdmToken extends LitElement {
     if (this.usePublicKey) {
       const key = this.publicKey.trim();
       if (!key) {
-        this.msg = 'paste an OpenSSH ssh-ed25519 public key first';
+        this.msg = 'paste a supported OpenSSH public key first';
         return;
       }
       body.public_key = key;
@@ -307,9 +307,18 @@ export class DdmToken extends LitElement {
 
   private keyActivationExample(tokenId: string): string {
     const base = location.origin;
-    return `# Ed25519 key-bound token activation (Python + cryptography)
+    return `# Key-bound token activation (Python + cryptography)
+# Direct TPM/PKCS#11 keys can be used without ssh-agent:
+#   DDM_URL=${base} DDM_TOKEN_ID=${tokenId} \\
+#   DDM_TOKEN_KEY='pkcs11:token=<token-label>;object=<key-label>;type=private' \\
+#   DDM_PKCS11_MODULE=/path/to/tpm2-pkcs11.so ddm-client services
+# For keys already loaded in ssh-agent, point DDM_TOKEN_KEY at the .pub file:
+#   DDM_URL=${base} DDM_TOKEN_ID=${tokenId} DDM_TOKEN_KEY=~/.ssh/id_ddm.pub ddm-client services
 python3 - <<'PY'
 import base64, httpx
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import load_ssh_private_key
 
 base = "${base}"
@@ -318,9 +327,21 @@ token_id = "${tokenId}"
 r = httpx.post(base + "/api/auth/token-key/challenge",
                json={"token_id": token_id}, timeout=10).json()["data"]
 challenge = base64.urlsafe_b64decode(r["challenge"] + "==")
-key = load_ssh_private_key(open("id_ed25519", "rb").read(), password=None)
+key = load_ssh_private_key(open("id_ddm", "rb").read(), password=None)
 signed = b"ddm/token-key-login/v1\\0" + challenge
-sig = base64.urlsafe_b64encode(key.sign(signed)).decode().rstrip("=")
+if isinstance(key, Ed25519PrivateKey):
+    signature = key.sign(signed)
+elif isinstance(key, rsa.RSAPrivateKey):
+    signature = key.sign(signed, padding.PKCS1v15(), hashes.SHA256())
+elif isinstance(key.curve, ec.SECP256R1):
+    signature = key.sign(signed, ec.ECDSA(hashes.SHA256()))
+elif isinstance(key.curve, ec.SECP384R1):
+    signature = key.sign(signed, ec.ECDSA(hashes.SHA384()))
+elif isinstance(key.curve, ec.SECP521R1):
+    signature = key.sign(signed, ec.ECDSA(hashes.SHA512()))
+else:
+    raise SystemExit("unsupported token key type")
+sig = base64.urlsafe_b64encode(signature).decode().rstrip("=")
 login = httpx.post(base + "/api/auth/token-key/login",
                    json={"challenge_id": r["challenge_id"], "signature": sig},
                    timeout=10).json()["data"]
@@ -522,14 +543,14 @@ PY`;
           <legend>token authentication</legend>
           <label><input type="checkbox" .checked=${this.usePublicKey}
             @change=${(e: Event) => (this.usePublicKey = (e.target as HTMLInputElement).checked)}>
-            bind to an Ed25519 public key instead of issuing a bearer secret</label>
+            bind to a public key instead of issuing a bearer secret</label>
           ${this.usePublicKey
-            ? html`<textarea style="width:100%;min-height:4em" placeholder="ssh-ed25519 AAAA… comment"
+            ? html`<textarea style="width:100%;min-height:4em" placeholder="ssh-ed25519 / ecdsa-sha2-nistp384 / ssh-rsa AAAA… comment"
                 .value=${this.publicKey}
                 @input=${(e: Event) => (this.publicKey = (e.target as HTMLTextAreaElement).value)}></textarea>
               <p class="muted">the response contains only a token id — no reusable bearer token. The client
                 requests a one-time challenge, signs it (with DDM's domain-separation prefix) using the matching private key, and receives a
-                short-lived (max 1h) bearer credential. Only OpenSSH <code>ssh-ed25519</code> keys are accepted.</p>`
+                short-lived (max 1h) bearer credential. OpenSSH <code>ssh-ed25519</code>, <code>ssh-rsa</code> (SHA-2 signatures), and <code>ecdsa-sha2-nistp256/384/521</code> keys are accepted. RSA keys must be at least 2048 bits.</p>`
             : html`<p class="muted">default: a symmetric bearer token is generated once and can be used
                 directly as <code>Authorization: Bearer …</code>.</p>`}
         </fieldset>
@@ -571,7 +592,7 @@ PY`;
                 <button class="small secondary" @click=${() => this.copy(this.keyActivationExample(this.issued!.token_id ?? ''))}>
                   copy activation example</button>
               </div>
-              <p class="muted">to use it, request a challenge and sign the decoded challenge bytes with the matching Ed25519 private key:</p>
+              <p class="muted">to use it, request a challenge and sign the decoded challenge bytes with the matching private key:</p>
               <pre>${this.keyActivationExample(this.issued.token_id ?? '')}</pre>
             </div>`
           : html`<div class="card">

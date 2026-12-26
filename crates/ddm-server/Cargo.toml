@@ -49,8 +49,14 @@ flate2 = "1.1"
 tempfile = "3"
 webauthn-rs = { version = "0.6.3", default-features = false }
 ed25519-dalek = "2"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+p256 = "0.14"
+p384 = "0.14"
+p521 = "0.14"
+sha2v11 = { package = "sha2", version = "0.11", features = ["oid"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.24"
 tower = "0.5"
 webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }
+rand10 = { package = "rand", version = "0.10" }

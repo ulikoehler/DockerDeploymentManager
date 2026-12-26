@@ -12,11 +12,14 @@ import json
 import os
 import sys
 
-from .client import DdmClient, DdmError
+import httpx
+
+from .client import DdmClient, DdmError, _parse_pkcs11_uri
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="ddm", description="Docker Deployment Manager client")
+    prog = os.path.basename(sys.argv[0]) or "ddm"
+    p = argparse.ArgumentParser(prog=prog, description="Docker Deployment Manager client")
     p.add_argument("--url", default=os.environ.get("DDM_URL", "http://localhost:8080"))
     p.add_argument("--user", default=os.environ.get("DDM_USER"))
     p.add_argument("--password", default=os.environ.get("DDM_PASSWORD"))
@@ -24,7 +27,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--token-id", default=os.environ.get("DDM_TOKEN_ID"),
                    help="key-bound token id to activate")
     p.add_argument("--token-key", default=os.environ.get("DDM_TOKEN_KEY"),
-                   help="OpenSSH Ed25519 private key for --token-id")
+                   help="OpenSSH private key, agent-backed public key, or "
+                        "pkcs11: URI for --token-id")
+    p.add_argument("--pkcs11-module",
+                   default=os.environ.get("DDM_PKCS11_MODULE")
+                   or os.environ.get("PKCS11_MODULE"),
+                   help="PKCS#11 module library for pkcs11: token keys")
+    p.add_argument("--pkcs11-pin", default=os.environ.get("DDM_PKCS11_PIN"),
+                   help="PKCS#11 user PIN; use 'prompt' to ask interactively")
     p.add_argument("--json", action="store_true", help="raw JSON output")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -189,7 +199,27 @@ def get_client(args) -> DdmClient:
     if not c.token and args.token_id:
         if not args.token_key:
             raise DdmError(0, "--token-id requires --token-key")
-        c.activate_token_key(args.token_id, args.token_key)
+        pkcs11_pin = args.pkcs11_pin
+        if args.token_key.lower().startswith("pkcs11:"):
+            has_uri_pin = False
+            try:
+                _attrs, query = _parse_pkcs11_uri(args.token_key)
+                has_uri_pin = "pin-value" in query
+            except DdmError:
+                # activate_token_key below reports the malformed URI. Do not
+                # ask for a PIN before reporting that more fundamental error.
+                has_uri_pin = True
+            if pkcs11_pin and pkcs11_pin.lower() == "prompt":
+                pkcs11_pin = getpass.getpass("PKCS#11 user PIN: ")
+            elif pkcs11_pin is None and not has_uri_pin and sys.stdin.isatty():
+                pkcs11_pin = getpass.getpass(
+                    "PKCS#11 user PIN (empty if the token does not need one): ")
+            if pkcs11_pin == "":
+                pkcs11_pin = None
+        c.activate_token_key(
+            args.token_id, args.token_key,
+            pkcs11_module=args.pkcs11_module, pkcs11_pin=pkcs11_pin,
+        )
     if not c.token:
         user = args.user or input("user: ")
         pw = args.password or getpass.getpass("password: ")
@@ -203,6 +233,9 @@ def main() -> int:
         return dispatch(args)
     except DdmError as e:
         print(f"error: {e.message}", file=sys.stderr)
+        return 2
+    except httpx.HTTPError as e:
+        print(f"error: cannot reach ddm server: {e}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130

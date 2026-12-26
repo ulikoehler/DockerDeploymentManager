@@ -53,6 +53,20 @@ jobs:
           cc="$(echo "$triple" | sed 's/-unknown//')-gcc"
           export "CARGO_TARGET_${env_name}_LINKER=$cc"
           cargo build --release -p ddm-server --target "$triple"
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - name: Build standalone ddm-client executable
+        run: ./build-executable.sh
+        working-directory: python
+      - name: Stage ddm-client executable
+        run: |
+          set -eu
+          v="${GITHUB_REF_NAME#v}"
+          [ "$v" = "$GITHUB_REF_NAME" ] && v="dev-$(git rev-parse --short HEAD)"
+          out="ddm-client-${v}-linux-${{ matrix.arch }}"
+          cp python/dist/ddm-client "$out"
+          chmod +x "$out"
+          ls -la "$out"
       - name: Package tarball
         run: |
           set -eu
@@ -71,7 +85,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ddm-${{ matrix.arch }}
-          path: ddm-*-linux-${{ matrix.arch }}.tar.gz
+          path: |
+            ddm-*-linux-${{ matrix.arch }}.tar.gz
+            ddm-client-*-linux-${{ matrix.arch }}
 
   publish:
     needs: binary
@@ -84,7 +100,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { path: dist, merge-multiple: true }
       - name: Checksums
-        run: cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && sha256sum *.tar.gz ddm-client-* > SHA256SUMS && cat SHA256SUMS
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

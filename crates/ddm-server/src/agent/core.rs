@@ -14,6 +14,9 @@ use crate::users::{self, User, UsersFile};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
+use p256::ecdsa::signature::Verifier as _;
+use rsa::traits::PublicKeyParts as _;
+use sha2v11::Digest as _;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,6 +55,15 @@ const MAX_PENDING_TOKEN_KEY_CHALLENGES: usize = 4096;
 /// a small per-grant cap prevents challenge spam for one leaked id from
 /// starving every other activation.
 const MAX_PENDING_CHALLENGES_PER_TOKEN: usize = 8;
+/// OpenSSH key blobs are small even for the largest accepted RSA keys;
+/// cap them before allocation-heavy parsing.
+const MAX_OPENSSH_PUBLIC_KEY_B64_LEN: usize = 16 * 1024;
+/// RSA-8192 signatures are 1024 bytes; this leaves generous headroom for
+/// every supported key type without admitting unbounded attacker input.
+const MAX_TOKEN_KEY_SIGNATURE_LEN: usize = 2048;
+/// RSA-1024 is too small for new credentials. The upper bound matches the
+/// RSA crate and bounds verification work for attacker-supplied public keys.
+const MIN_RSA_MODULUS_BITS: usize = 2048;
 
 struct PendingPasskeyRegistration {
     user: String,
@@ -334,43 +346,163 @@ fn read_ssh_string<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
     Ok(out)
 }
 
-/// Parse and normalize an OpenSSH Ed25519 public key. Comments are stripped;
-/// the returned tuple is `(raw public key, normalized one-line public key)`.
-pub(crate) fn parse_ssh_ed25519_public_key(input: &str) -> Result<([u8; 32], String)> {
+#[derive(Clone, Debug)]
+pub(crate) enum TokenPublicKey {
+    Ed25519(VerifyingKey),
+    Rsa(rsa::PublicKey),
+    EcdsaP256(p256::ecdsa::VerifyingKey),
+    EcdsaP384(p384::ecdsa::VerifyingKey),
+    EcdsaP521(p521::ecdsa::VerifyingKey),
+}
+
+fn encode_ssh_string(bytes: &[u8]) -> Vec<u8> {
+    let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Serialize a positive integer in OpenSSH's mpint representation. Inputs
+/// are already trimmed unsigned big-endian bytes; zero is the empty string.
+fn encode_ssh_mpint(bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(bytes.len() + 1);
+    if bytes.first().is_some_and(|b| b & 0x80 != 0) {
+        body.push(0);
+    }
+    body.extend_from_slice(bytes);
+    encode_ssh_string(&body)
+}
+
+fn read_ssh_mpint<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let raw = read_ssh_string(buf, pos)?;
+    if raw.first().is_some_and(|b| b & 0x80 != 0) {
+        bail!("negative mpint in OpenSSH RSA key");
+    }
+    let mut bytes = raw;
+    while bytes.first() == Some(&0) {
+        bytes = &bytes[1..];
+    }
+    if bytes.is_empty() {
+        bail!("zero mpint in OpenSSH RSA key");
+    }
+    Ok(bytes)
+}
+
+/// Parse and normalize a supported OpenSSH public key. Comments are
+/// stripped; the returned tuple is `(validated key, normalized one-line key)`.
+pub(crate) fn parse_ssh_public_key(input: &str) -> Result<(TokenPublicKey, String)> {
     let mut parts = input.split_whitespace();
-    let kind = parts.next().unwrap_or_default();
+    let input_kind = parts.next().unwrap_or_default();
     let encoded = parts.next().unwrap_or_default();
-    if kind != "ssh-ed25519" || encoded.is_empty() {
-        bail!("public_key must be an OpenSSH ssh-ed25519 key");
+    if encoded.is_empty() || encoded.len() > MAX_OPENSSH_PUBLIC_KEY_B64_LEN {
+        bail!("public_key must be an OpenSSH public key");
+    }
+    let rsa_kind = matches!(input_kind, "ssh-rsa" | "rsa-sha2-256" | "rsa-sha2-512");
+    let supported = input_kind == "ssh-ed25519"
+        || rsa_kind
+        || matches!(
+            input_kind,
+            "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521"
+        );
+    if !supported {
+        bail!(
+            "unsupported OpenSSH public key type; supported types are ssh-ed25519, ssh-rsa, rsa-sha2-256, rsa-sha2-512, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521"
+        );
     }
     let wire = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .context("invalid OpenSSH public key base64")?;
+    if wire.len() > MAX_OPENSSH_PUBLIC_KEY_B64_LEN {
+        bail!("OpenSSH public key is too large");
+    }
     let mut pos = 0usize;
     let alg = read_ssh_string(&wire, &mut pos)?;
-    if alg != b"ssh-ed25519" {
-        bail!("OpenSSH key payload is not ssh-ed25519");
-    }
-    let key = read_ssh_string(&wire, &mut pos)?;
-    if pos != wire.len() {
-        bail!("unexpected trailing data in OpenSSH key");
-    }
-    let raw: [u8; 32] = key
-        .try_into()
-        .map_err(|_| anyhow!("ssh-ed25519 public key must be 32 bytes"))?;
-    let key = VerifyingKey::from_bytes(&raw).context("invalid Ed25519 public key")?;
-    if key.is_weak() {
-        bail!("ssh-ed25519 public key is weak/small-order");
-    }
+
+    let (key, canonical_kind, canonical_wire) = if input_kind == "ssh-ed25519" {
+        if alg != b"ssh-ed25519" {
+            bail!("OpenSSH key payload does not match ssh-ed25519");
+        }
+        let raw = read_ssh_string(&wire, &mut pos)?;
+        if pos != wire.len() {
+            bail!("unexpected trailing data in OpenSSH key");
+        }
+        let raw: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| anyhow!("ssh-ed25519 public key must be 32 bytes"))?;
+        let key = VerifyingKey::from_bytes(&raw).context("invalid Ed25519 public key")?;
+        if key.is_weak() {
+            bail!("ssh-ed25519 public key is weak/small-order");
+        }
+        let mut canonical = encode_ssh_string(b"ssh-ed25519");
+        canonical.extend_from_slice(&encode_ssh_string(&raw));
+        (TokenPublicKey::Ed25519(key), "ssh-ed25519", canonical)
+    } else if rsa_kind {
+        // RFC 8332 keeps the public-key blob format and its embedded
+        // algorithm string at "ssh-rsa" even when the signature algorithm is
+        // rsa-sha2-256 or rsa-sha2-512.
+        if alg != b"ssh-rsa" {
+            bail!("OpenSSH key payload is not in ssh-rsa format");
+        }
+        let e_bytes = read_ssh_mpint(&wire, &mut pos)?;
+        let n_bytes = read_ssh_mpint(&wire, &mut pos)?;
+        if pos != wire.len() {
+            bail!("unexpected trailing data in OpenSSH key");
+        }
+        let e = rsa::BoxedUint::from_be_slice_vartime(e_bytes);
+        let n = rsa::BoxedUint::from_be_slice_vartime(n_bytes);
+        let key = rsa::PublicKey::new_with_size_limits(
+            n,
+            e,
+            MIN_RSA_MODULUS_BITS..=rsa::PublicKey::MAX_SIZE,
+        )
+        .context("invalid or unsupported RSA public key")?;
+        let mut canonical = encode_ssh_string(b"ssh-rsa");
+        canonical.extend_from_slice(&encode_ssh_mpint(&key.e_bytes()));
+        canonical.extend_from_slice(&encode_ssh_mpint(&key.n_bytes()));
+        (TokenPublicKey::Rsa(key), "ssh-rsa", canonical)
+    } else {
+        let curve_name = read_ssh_string(&wire, &mut pos)?;
+        let point = read_ssh_string(&wire, &mut pos)?;
+        if pos != wire.len() {
+            bail!("unexpected trailing data in OpenSSH key");
+        }
+        macro_rules! ecdsa_key {
+            ($variant:ident, $module:ident, $kind:literal, $curve:literal) => {{
+                if alg != $kind.as_bytes() || curve_name != $curve.as_bytes() {
+                    bail!(concat!("OpenSSH key payload does not match ", $kind));
+                }
+                let key = $module::ecdsa::VerifyingKey::from_sec1_bytes(point)
+                    .map_err(|_| anyhow!(concat!("invalid ", $kind, " public key")))?;
+                let sec1 = key.to_sec1_point(false);
+                let mut canonical = encode_ssh_string($kind.as_bytes());
+                canonical.extend_from_slice(&encode_ssh_string($curve.as_bytes()));
+                canonical.extend_from_slice(&encode_ssh_string(sec1.as_bytes()));
+                (TokenPublicKey::$variant(key), $kind, canonical)
+            }};
+        }
+        match input_kind {
+            "ecdsa-sha2-nistp256" => {
+                ecdsa_key!(EcdsaP256, p256, "ecdsa-sha2-nistp256", "nistp256")
+            }
+            "ecdsa-sha2-nistp384" => {
+                ecdsa_key!(EcdsaP384, p384, "ecdsa-sha2-nistp384", "nistp384")
+            }
+            "ecdsa-sha2-nistp521" => {
+                ecdsa_key!(EcdsaP521, p521, "ecdsa-sha2-nistp521", "nistp521")
+            }
+            _ => unreachable!("unsupported key kind was rejected above"),
+        }
+    };
+
     let normalized = format!(
-        "ssh-ed25519 {}",
-        base64::engine::general_purpose::STANDARD.encode(&wire)
+        "{} {}",
+        canonical_kind,
+        base64::engine::general_purpose::STANDARD.encode(&canonical_wire)
     );
-    Ok((raw, normalized))
+    Ok((key, normalized))
 }
 
-/// Message the Ed25519 key must sign for token activation: a domain
-/// separation prefix followed by the decoded one-time challenge bytes.
+/// Message the token key must sign for activation: a domain-separation
+/// prefix followed by the decoded one-time challenge bytes.
 pub(crate) fn token_key_signing_message(challenge: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(TOKEN_KEY_SIGNATURE_DOMAIN.len() + challenge.len());
     out.extend_from_slice(TOKEN_KEY_SIGNATURE_DOMAIN);
@@ -378,19 +510,72 @@ pub(crate) fn token_key_signing_message(challenge: &[u8]) -> Vec<u8> {
     out
 }
 
-fn verify_ed25519_signature(public_key: &str, message: &[u8], signature_b64: &str) -> Result<bool> {
-    let (raw, _) = parse_ssh_ed25519_public_key(public_key)?;
-    let key = VerifyingKey::from_bytes(&raw).context("invalid Ed25519 public key")?;
+fn verify_rsa_signature(key: &rsa::PublicKey, message: &[u8], signature: &[u8]) -> bool {
+    // RSA keys are algorithm-independent in SSH. OpenSSH no longer uses the
+    // SHA-1 ssh-rsa signature algorithm, so accept only the two SHA-2 variants
+    // defined for RSA keys. Trying both keeps the activation request compact
+    // while preserving an explicit modern-hash-only policy.
+    let sha256 = sha2v11::Sha256::digest(message);
+    if key
+        .verify(
+            rsa::Pkcs1v15Sign::new::<sha2v11::Sha256>(),
+            &sha256,
+            signature,
+        )
+        .is_ok()
+    {
+        return true;
+    }
+    let sha512 = sha2v11::Sha512::digest(message);
+    key.verify(
+        rsa::Pkcs1v15Sign::new::<sha2v11::Sha512>(),
+        &sha512,
+        signature,
+    )
+    .is_ok()
+}
+
+fn verify_token_key_signature(
+    public_key: &str,
+    message: &[u8],
+    signature_b64: &str,
+) -> Result<bool> {
+    let (key, _) = parse_ssh_public_key(public_key)?;
+    // Bound the encoded input before base64 allocation as well as the decoded
+    // signature below; login is an unauthenticated endpoint.
+    if signature_b64.len() > MAX_TOKEN_KEY_SIGNATURE_LEN.div_ceil(3) * 4 {
+        bail!("token key signature is too large");
+    }
     let sig_bytes = decode_b64_any(signature_b64)?;
-    let sig_raw: [u8; 64] = sig_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("Ed25519 signature must be 64 bytes"))?;
-    let sig = Signature::from_bytes(&sig_raw);
-    // Strict verification rejects small-order public keys and signature R
-    // values; ordinary RFC verification is malleable for such adversarial
-    // keys, which matters because users paste the public key into the grant.
-    Ok(key.verify_strict(message, &sig).is_ok())
+    if sig_bytes.len() > MAX_TOKEN_KEY_SIGNATURE_LEN {
+        bail!("token key signature is too large");
+    }
+    Ok(match key {
+        TokenPublicKey::Ed25519(key) => {
+            let sig_raw: [u8; 64] = match sig_bytes.as_slice().try_into() {
+                Ok(v) => v,
+                Err(_) => return Ok(false),
+            };
+            let sig = Signature::from_bytes(&sig_raw);
+            // Strict verification rejects small-order public keys and signature R
+            // values; ordinary RFC verification is malleable for such adversarial
+            // keys, which matters because users paste the public key into the grant.
+            key.verify_strict(message, &sig).is_ok()
+        }
+        TokenPublicKey::Rsa(key) => verify_rsa_signature(&key, message, &sig_bytes),
+        TokenPublicKey::EcdsaP256(key) => match p256::ecdsa::DerSignature::from_bytes(&sig_bytes) {
+            Ok(sig) => key.verify(message, &sig).is_ok(),
+            Err(_) => false,
+        },
+        TokenPublicKey::EcdsaP384(key) => match p384::ecdsa::DerSignature::from_bytes(&sig_bytes) {
+            Ok(sig) => key.verify(message, &sig).is_ok(),
+            Err(_) => false,
+        },
+        TokenPublicKey::EcdsaP521(key) => match p521::ecdsa::DerSignature::from_bytes(&sig_bytes) {
+            Ok(sig) => key.verify(message, &sig).is_ok(),
+            Err(_) => false,
+        },
+    })
 }
 
 fn random_urlsafe(len: usize) -> String {
@@ -1700,7 +1885,7 @@ impl AgentCore {
             .public_key
             .as_deref()
             .ok_or_else(|| anyhow!("unknown key-bound token"))?;
-        if !verify_ed25519_signature(
+        if !verify_token_key_signature(
             public_key,
             &token_key_signing_message(&pending.challenge),
             signature_b64,
@@ -2222,7 +2407,7 @@ impl AgentCore {
         // A revoked parent must not mint children.
         self.check_not_revoked(&parent_claims)?;
         let key_normalized = match public_key.as_deref() {
-            Some(k) => Some(parse_ssh_ed25519_public_key(k)?.1),
+            Some(k) => Some(parse_ssh_public_key(k)?.1),
             None => None,
         };
         let key_auth = key_normalized.is_some();
@@ -2239,7 +2424,7 @@ impl AgentCore {
         let claims = self.jwt.verify(&token).unwrap();
         // Hand out a short opaque token instead of the JWT itself — agents
         // mix up long strings. Key-bound grants deliberately do not hand out
-        // any bearer alias: only a fresh Ed25519 challenge signature can
+        // any bearer alias: only a fresh public-key challenge signature can
         // derive a short-lived API credential from the registered grant.
         let short = if key_auth {
             String::new()

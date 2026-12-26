@@ -1,12 +1,31 @@
-# Python client & `ddm` CLI
+# Python client & `ddm-client` CLI
 
 ## Install
 
 ```bash
 cd python
-pip install -e .          # installs `ddm`
+pip install -e .          # installs `ddm-client` (and the shorter `ddm` alias)
 pip install -e '.[dev]'   # + pytest for tests
 ```
+
+## Standalone executable
+
+A self-contained executable (no Python installation required on the client)
+can be built on Linux with:
+
+```bash
+cd python
+./build-executable.sh
+./dist/ddm-client --help
+```
+
+The result is `python/dist/ddm-client`. Tagged releases also publish
+`ddm-client-<version>-linux-x86_64` and `-linux-aarch64` executables with
+checksums. The executable is architecture- and libc-specific (currently a
+dynamically linked glibc Linux binary). It bundles the client and Python
+cryptographic bindings, but it does **not** bundle a PKCS#11 token module:
+install the module for your hardware (for example `tpm2-pkcs11`) on the
+client machine and point the client at its `.so` as shown below.
 
 ## CLI
 
@@ -16,42 +35,91 @@ Config via env or flags: `DDM_URL` (default `http://localhost:8080`),
 
 For public-key-bound tokens, set `DDM_TOKEN_ID` plus `DDM_TOKEN_KEY` (or use
 `--token-id`/`--token-key`) instead of `DDM_TOKEN`; the client signs the
-server's one-time challenge with the OpenSSH Ed25519 private key, uses the
-resulting short-lived token, and transparently reactivates it before expiry:
+server's one-time challenge with the private key, uses the resulting
+short-lived token, and transparently reactivates it before expiry. Ed25519,
+RSA (minimum 2048 bits server-side) and ECDSA nistp256/nistp384/nistp521 keys
+are supported:
 
 ```bash
 # once: create a dedicated key if needed, then paste id_ddm.pub when minting
-ssh-keygen -t ed25519 -f ~/.ssh/id_ddm
-DDM_TOKEN_ID=<token-id> DDM_TOKEN_KEY=~/.ssh/id_ddm ddm services
+ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ddm   # or: ssh-keygen -t ed25519 -f ~/.ssh/id_ddm
+DDM_TOKEN_ID=<token-id> DDM_TOKEN_KEY=~/.ssh/id_ddm ddm-client services
+```
+
+### Direct PKCS#11 / TPM keys
+
+`DDM_TOKEN_KEY` can also be a PKCS#11 URI. In that mode the executable talks
+to the token directly — `ssh-agent` is not required. The private key never
+leaves the token:
+
+```bash
+# Debian/Ubuntu example; the exact module path is platform-dependent
+export DDM_PKCS11_MODULE=/usr/lib/x86_64-linux-gnu/pkcs11/libtpm2_pkcs11.so
+export DDM_TOKEN_ID=<token-id>
+export DDM_TOKEN_KEY='pkcs11:token=<token-label>;object=<key-label>;type=private'
+
+# asks for the token user PIN interactively, then uses the token key
+ddm-client services
+```
+
+For non-interactive use set `DDM_PKCS11_PIN` or pass `--pkcs11-pin`. The PIN
+is kept in client memory so the short-lived credential can be renewed before
+expiry. `--pkcs11-pin prompt` forces an interactive prompt. Alternatively use
+`PKCS11_MODULE` or a `module-path` URI query parameter instead of
+`--pkcs11-module`/`DDM_PKCS11_MODULE`.
+
+URI path attributes supported by the client are `token`, `serial`, `object`,
+`id`, and `type=private`. Percent-encode spaces and punctuation in labels
+(RFC 7512 style). `id` is interpreted as hexadecimal when it is valid even
+length hex, otherwise as bytes. Token-module-specific environment variables
+still apply; for example tpm2-pkcs11 may need `TPM2_PKCS11_STORE` or
+`TPM2_PKCS11_TCTI` depending on how the token store was configured.
+
+RSA keys use SHA-256 PKCS#1 v1.5 signatures; ECDSA uses the curve-mandated
+SHA-2 hash and is sent to DDM in ASN.1 DER form. EdDSA keys use pure EdDSA;
+the server currently accepts Ed25519 public keys. The server additionally
+enforces RSA keys of at least 2048 bits.
+
+### ssh-agent keys
+
+For non-exportable hardware keys already loaded into `ssh-agent`, point
+`DDM_TOKEN_KEY` at the public `.pub` file instead of a private key. The
+client then asks the agent to sign each one-time challenge; the private key
+never leaves the hardware/agent:
+
+```bash
+# exact PKCS#11 module path is platform-dependent
+ssh-add -s /path/to/tpm2-pkcs11.so
+DDM_TOKEN_ID=<token-id> DDM_TOKEN_KEY=~/.ssh/id_ddm.pub ddm-client services
 ```
 
 ```
-ddm login
-ddm services
-ddm status [service]
-ddm logs <svc> [--follow] [--grep X] [--regex X] [--exclude-regex X]
+ddm-client login
+ddm-client services
+ddm-client status [service]
+ddm-client logs <svc> [--follow] [--grep X] [--regex X] [--exclude-regex X]
      [--stream stderr] [--container web] [--since 1700000000] [--tail 500]
-ddm update|pull|up|down|restart|start|stop|enable|disable <svc>
-ddm create <name> --compose compose.yml | --template <id> [--var k=v]
+ddm-client update|pull|up|down|restart|start|stop|enable|disable <svc>
+ddm-client create <name> --compose compose.yml | --template <id> [--var k=v]
      [--no-unit] [--no-enable] [--start]
-ddm delete <svc> [--keep-dir]
-ddm compose <svc> get | put [file|-] [--recreate]
-ddm files <svc> ls|cat|write|mkdir|rename|rm [path] [arg]
-ddm git <svc> repos|status|log|branches|clone|pull|fetch|checkout
+ddm-client delete <svc> [--keep-dir]
+ddm-client compose <svc> get | put [file|-] [--recreate]
+ddm-client files <svc> ls|cat|write|mkdir|rename|rm [path] [arg]
+ddm-client git <svc> repos|status|log|branches|clone|pull|fetch|checkout
      [path] [url|ref] [--branch B] [-n N]
-ddm unit <svc> get | put [file|-] [--restart] | check | regenerate
-ddm backup <svc> status|check|provision|run|snapshots|forget|restore
+ddm-client unit <svc> get | put [file|-] [--restart] | check | regenerate
+ddm-client backup <svc> status|check|provision|run|snapshots|forget|restore
      [--snapshot S] [--target /path]
-ddm monitor status|events|test [svc]
-ddm notify list|add|update|remove <id> [--type telegram] [--set k=v]
+ddm-client monitor status|events|test [svc]
+ddm-client notify list|add|update|remove <id> [--type telegram] [--set k=v]
      [--json-body '{...}']
-ddm notify-test <id> [--message ...]
-ddm users list|show|add|remove|passwd|access|roles|policy|features ...
-ddm commands                              # list sections/items
-ddm exec <section> <item> [--param k=v]   # run + stream output
-ddm cexec <svc> <container> <cmd...>      # docker exec, streamed
-ddm events                                # monitoring events
-ddm audit                                 # audit ring (admin)
+ddm-client notify-test <id> [--message ...]
+ddm-client users list|show|add|remove|passwd|access|roles|policy|features ...
+ddm-client commands                              # list sections/items
+ddm-client exec <section> <item> [--param k=v]   # run + stream output
+ddm-client cexec <svc> <container> <cmd...>      # docker exec, streamed
+ddm-client events                                # monitoring events
+ddm-client audit                                 # audit ring (admin)
 ```
 
 Lifecycle commands stream the execution output live and exit with the
@@ -66,7 +134,11 @@ c = DdmClient("http://localhost:8080")
 c.login("admin", "secret")
 
 # or activate a key-bound token (no long-lived bearer secret involved):
-# c.activate_token_key("<token-id>", "~/.ssh/id_ed25519")
+# c.activate_token_key("<token-id>", "~/.ssh/id_ddm")  # private key
+# c.activate_token_key("<token-id>", "~/.ssh/id_ddm.pub")  # or key in ssh-agent
+# c.activate_token_key("<token-id>", "pkcs11:token=tpm;object=ddm;type=private",
+#                        pkcs11_module="/usr/lib/x86_64-linux-gnu/pkcs11/libtpm2_pkcs11.so",
+#                        pkcs11_pin="…")  # direct PKCS#11/TPM key
 
 for s in c.services():
     print(s["name"], s["running"], "/", s["total"])
@@ -114,5 +186,5 @@ c.gitops_status(); c.gitops_sync(); c.gitops_push()
 ```
 
 ```bash
-ddm gitops status|sync|push
+ddm-client gitops status|sync|push
 ```

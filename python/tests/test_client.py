@@ -188,16 +188,337 @@ def test_activate_token_key_signs_challenge(tmp_path):
     assert c.token == "activated-2"
 
 
-def test_activate_token_key_rejects_non_ed25519(tmp_path):
-    from cryptography.hazmat.primitives.asymmetric import rsa
+@pytest.mark.parametrize("kind", ["rsa", "nistp256", "nistp384", "nistp521"])
+def test_activate_token_key_signs_rsa_and_ecdsa(tmp_path, kind):
+    import base64
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
     from cryptography.hazmat.primitives.serialization import (
         Encoding, PrivateFormat, NoEncryption,
     )
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    key_path = tmp_path / "id_rsa"
+
+    if kind == "rsa":
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    else:
+        curve = {
+            "nistp256": ec.SECP256R1,
+            "nistp384": ec.SECP384R1,
+            "nistp521": ec.SECP521R1,
+        }[kind]()
+        key = ec.generate_private_key(curve)
+    key_path = tmp_path / "id_key"
+    key_path.write_bytes(key.private_bytes(
+        Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()))
+    challenge = b"0123456789abcdef0123456789abcdef"
+    seen = {}
+
+    def h(req):
+        body = json.loads(req.content)
+        if req.url.path == "/api/auth/token-key/challenge":
+            assert body == {"token_id": "tid"}
+            return ok({
+                "challenge_id": "cid",
+                "challenge": base64.urlsafe_b64encode(challenge).decode().rstrip("="),
+                "expires_in": 120,
+            })
+        assert req.url.path == "/api/auth/token-key/login"
+        seen.update(body)
+        return ok({"token": "activated", "name": "u", "roles": [],
+                   "expires_at": int(time.time()) + 3600})
+
+    c = make_client(h)
+    assert c.activate_token_key("tid", str(key_path))["token"] == "activated"
+    sig = base64.urlsafe_b64decode(seen["signature"] + "==")
+    signed = b"ddm/token-key-login/v1\0" + challenge
+    if kind == "rsa":
+        key.public_key().verify(sig, signed, padding.PKCS1v15(), hashes.SHA256())
+    else:
+        hash_alg = {
+            "nistp256": hashes.SHA256,
+            "nistp384": hashes.SHA384,
+            "nistp521": hashes.SHA512,
+        }[kind]()
+        key.public_key().verify(sig, signed, ec.ECDSA(hash_alg))
+
+
+def test_activate_token_key_rejects_unsupported_key_type(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric import dsa
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding, PrivateFormat, NoEncryption,
+    )
+    key = dsa.generate_private_key(key_size=1024)
+    key_path = tmp_path / "id_dsa"
     key_path.write_bytes(key.private_bytes(
         Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()))
 
     c = DdmClient("http://test")
-    with pytest.raises(DdmError, match="Ed25519"):
+    with pytest.raises(DdmError, match="RSA, ECDSA"):
         c.activate_token_key("tid", str(key_path))
+
+
+def test_activate_token_key_uses_ssh_agent_public_key(tmp_path, monkeypatch):
+    import base64
+    import socket
+    import struct
+    import threading
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding, PublicFormat,
+    )
+
+    def ssh_string(data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + data
+
+    def read_ssh_string(buf: bytes, pos: int) -> tuple[bytes, int]:
+        n = struct.unpack(">I", buf[pos:pos + 4])[0]
+        pos += 4
+        return buf[pos:pos + n], pos + n
+
+    def mpint(value: int) -> bytes:
+        raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+        if raw and raw[0] & 0x80:
+            raw = b"\0" + raw
+        return ssh_string(raw)
+
+    def recv_exact(conn: socket.socket, n: int) -> bytes:
+        out = b""
+        while len(out) < n:
+            part = conn.recv(n - len(out))
+            if not part:
+                raise RuntimeError("client closed agent socket")
+            out += part
+        return out
+
+    key = ec.generate_private_key(ec.SECP384R1())
+    public_line = key.public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH)
+    key_blob = base64.b64decode(public_line.split()[1])
+    key_path = tmp_path / "id_ecdsa.pub"
+    key_path.write_bytes(public_line)
+    agent_path = tmp_path / "agent.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(agent_path))
+    listener.listen(1)
+    seen = {}
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn, listener:
+            for _ in range(2):
+                n = struct.unpack(">I", recv_exact(conn, 4))[0]
+                payload = recv_exact(conn, n)
+                if payload[0] == 11:
+                    answer = (b"\x0c" + struct.pack(">I", 1) + ssh_string(key_blob)
+                              + ssh_string(b"tpm test key"))
+                elif payload[0] == 13:
+                    pos = 1
+                    blob, pos = read_ssh_string(payload, pos)
+                    data, pos = read_ssh_string(payload, pos)
+                    flags = struct.unpack(">I", payload[pos:pos + 4])[0]
+                    assert blob == key_blob
+                    assert flags == 2
+                    seen["message"] = data
+                    der = key.sign(data, ec.ECDSA(hashes.SHA384()))
+                    r, s = decode_dss_signature(der)
+                    inner = mpint(r) + mpint(s)
+                    wire = ssh_string(b"ecdsa-sha2-nistp384") + ssh_string(inner)
+                    answer = b"\x0e" + ssh_string(wire)
+                else:
+                    raise RuntimeError(f"unexpected agent request {payload[0]}")
+                conn.sendall(struct.pack(">I", len(answer)) + answer)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(agent_path))
+    challenge = b"0123456789abcdef0123456789abcdef"
+    seen_http = {}
+
+    def h(req):
+        body = json.loads(req.content)
+        if req.url.path == "/api/auth/token-key/challenge":
+            return ok({
+                "challenge_id": "cid",
+                "challenge": base64.urlsafe_b64encode(challenge).decode().rstrip("="),
+                "expires_in": 120,
+            })
+        assert req.url.path == "/api/auth/token-key/login"
+        seen_http.update(body)
+        return ok({"token": "activated", "name": "u", "roles": [],
+                   "expires_at": int(time.time()) + 3600})
+
+    c = make_client(h)
+    assert c.activate_token_key("tid", str(key_path))["token"] == "activated"
+    thread.join(timeout=2)
+    signed = b"ddm/token-key-login/v1\0" + challenge
+    assert seen["message"] == signed
+    sig = base64.urlsafe_b64decode(seen_http["signature"] + "==")
+    key.public_key().verify(sig, signed, ec.ECDSA(hashes.SHA384()))
+
+
+def test_pkcs11_uri_parser_subset():
+    from ddm_client.client import _parse_pkcs11_uri
+    attrs, query = _parse_pkcs11_uri(
+        "pkcs11:token=my%20token;object=my%2Fkey;type=private"
+        "?module-path=/tmp/module.so&pin-value=1234")
+    assert attrs == {
+        "token": "my token", "object": "my/key", "type": "private",
+    }
+    assert query == {"module-path": "/tmp/module.so", "pin-value": "1234"}
+
+    with pytest.raises(DdmError, match="type=private"):
+        _parse_pkcs11_uri("pkcs11:object=x;type=public")
+    with pytest.raises(DdmError, match="unsupported PKCS#11 URI attribute"):
+        _parse_pkcs11_uri("pkcs11:object=x;manufacturer=y")
+
+
+class _FakePkcs11Token:
+    label = "ddmtest"
+    serial = b"ddmtest-serial"
+
+    def __init__(self, key):
+        self.key = key
+        self.opened_with = []
+
+    def open(self, user_pin=None, **_kwargs):
+        self.opened_with.append(user_pin)
+        return _FakePkcs11Session(self.key)
+
+
+class _FakePkcs11Session:
+    def __init__(self, key):
+        self.key = key
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def get_key(self, object_class=None, label=None, id=None):
+        import pkcs11
+        assert object_class == pkcs11.ObjectClass.PRIVATE_KEY
+        if label is not None:
+            assert label == self.key.label
+        if id is not None:
+            assert id == self.key.id
+        return self.key
+
+    def get_objects(self, attrs=None):
+        return iter(())
+
+
+class _FakePkcs11Lib:
+    def __init__(self, token):
+        self.token = token
+
+    def get_tokens(self, token_label=None):
+        assert token_label == self.token.label
+        return iter((self.token,))
+
+
+class _FakePkcs11Key:
+    id = b"key-id"
+    label = "testkey"
+
+    def __init__(self, key_type):
+        self.key_type = key_type
+        self.calls = []
+
+
+def test_pkcs11_rsa_falls_back_to_manual_digestinfo(monkeypatch):
+    import hashlib
+    import pkcs11
+    from ddm_client.client import _SHA256_DIGESTINFO_PREFIX, _sign_with_pkcs11
+
+    class RsaKey(_FakePkcs11Key):
+        def sign(self, data, mechanism=None, **_kwargs):
+            self.calls.append((data, mechanism))
+            if mechanism == pkcs11.Mechanism.SHA256_RSA_PKCS:
+                raise pkcs11.MechanismInvalid()
+            assert mechanism == pkcs11.Mechanism.RSA_PKCS
+            return b"rsa-signature"
+
+    key = RsaKey(pkcs11.KeyType.RSA)
+    token = _FakePkcs11Token(key)
+    monkeypatch.setattr(pkcs11, "lib", lambda _path: _FakePkcs11Lib(token))
+
+    message = b"message to sign"
+    out = _sign_with_pkcs11(
+        "pkcs11:token=ddmtest;object=testkey;type=private",
+        message, module_path="/module.so", pin="1234")
+    assert out == b"rsa-signature"
+    assert token.opened_with == ["1234"]
+    assert key.calls[0] == (message, pkcs11.Mechanism.SHA256_RSA_PKCS)
+    expected = _SHA256_DIGESTINFO_PREFIX + hashlib.sha256(message).digest()
+    assert key.calls[1] == (expected, pkcs11.Mechanism.RSA_PKCS)
+
+
+def test_pkcs11_ecdsa_falls_back_and_der_encodes(monkeypatch):
+    import pkcs11
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from ddm_client.client import _sign_with_pkcs11
+
+    class EcKey(_FakePkcs11Key):
+        def __getitem__(self, attr):
+            if attr == pkcs11.Attribute.EC_PARAMS:
+                return bytes.fromhex("06052b81040022")  # secp384r1
+            raise KeyError(attr)
+
+        def sign(self, data, mechanism=None, **_kwargs):
+            self.calls.append((data, mechanism))
+            if mechanism == pkcs11.Mechanism.ECDSA_SHA384:
+                raise pkcs11.MechanismInvalid()
+            assert mechanism == pkcs11.Mechanism.ECDSA
+            return (1).to_bytes(48, "big") + (2).to_bytes(48, "big")
+
+    key = EcKey(pkcs11.KeyType.EC)
+    token = _FakePkcs11Token(key)
+    monkeypatch.setattr(pkcs11, "lib", lambda _path: _FakePkcs11Lib(token))
+
+    message = b"message to sign"
+    der = _sign_with_pkcs11(
+        "pkcs11:token=ddmtest;object=testkey;type=private",
+        message, module_path="/module.so", pin="1234")
+    assert decode_dss_signature(der) == (1, 2)
+    assert key.calls[0][0] == message
+    assert len(key.calls[1][0]) == 48  # SHA-384 digest for nistp384
+
+
+def test_activate_token_key_uses_direct_pkcs11(monkeypatch):
+    import base64
+    import ddm_client.client as client_mod
+
+    challenge = b"0123456789abcdef0123456789abcdef"
+    calls = []
+    seen_http = {}
+
+    def fake_sign(uri, message, module_path=None, pin=None):
+        calls.append((uri, message, module_path, pin))
+        return b"pkcs11-signature"
+
+    monkeypatch.setattr(client_mod, "_sign_with_pkcs11", fake_sign)
+
+    def h(req):
+        body = json.loads(req.content)
+        if req.url.path == "/api/auth/token-key/challenge":
+            return ok({
+                "challenge_id": "cid",
+                "challenge": base64.urlsafe_b64encode(challenge).decode().rstrip("="),
+                "expires_in": 120,
+            })
+        assert req.url.path == "/api/auth/token-key/login"
+        seen_http.update(body)
+        return ok({"token": "activated", "name": "u", "roles": [],
+                   "expires_at": int(time.time()) + 3600})
+
+    c = make_client(h)
+    uri = "pkcs11:token=ddmtest;object=testkey;type=private"
+    r = c.activate_token_key(
+        "tid", uri, pkcs11_module="/module.so", pkcs11_pin="1234")
+    assert r["token"] == "activated"
+    assert calls == [(
+        uri, b"ddm/token-key-login/v1\0" + challenge,
+        "/module.so", "1234",
+    )]
+    assert base64.urlsafe_b64decode(seen_http["signature"] + "==") == b"pkcs11-signature"

@@ -219,14 +219,18 @@ the login that produced it.
    actions and unit writes work on the allowed services — `admin`
    itself is still stripped, and an explicit `actions` list can
    narrow the role set further.
-   Tokens may also be **public-key bound** by passing an OpenSSH
-   `ssh-ed25519` `public_key` at mint time. In that mode DDM stores only the
-   public key and returns no reusable symmetric bearer secret. Possession of
-   the token id alone is insufficient: activation requires signing a random,
-   single-use, 120-second challenge with the matching private key. The signed
-   message is domain-separated (`b"ddm/token-key-login/v1\0" + challenge`)
-   so a malicious or compromised service cannot repurpose it as a raw Ed25519
-   signature over attacker-chosen bytes. A valid signature mints a child
+   Tokens may also be **public-key bound** by passing a supported OpenSSH
+   `public_key` at mint time: `ssh-ed25519`, RSA
+   (`ssh-rsa`, minimum 2048 bits, SHA-256/SHA-512 PKCS#1 v1.5 signatures), or
+   ECDSA (`ecdsa-sha2-nistp256`/`nistp384`/`nistp521`). In that mode DDM stores
+   only the public key and returns no reusable symmetric bearer secret.
+   Possession of the token id alone is insufficient: activation requires
+   signing a random, single-use, 120-second challenge with the matching private
+   key. The signed message is domain-separated
+   (`b"ddm/token-key-login/v1\0" + challenge`) so a malicious or compromised
+   service cannot repurpose it as a raw signature over attacker-chosen bytes.
+   Signature transport is algorithm-native: raw 64-byte Ed25519, raw RSA
+   PKCS#1 v1.5 output, or ASN.1 DER ECDSA. A valid signature mints a child
    credential capped at one hour (and at the original
    grant expiry), carrying exactly the stored scope intersected with the
    user's fresh roles. Revoking the grant immediately invalidates credentials

@@ -16,13 +16,18 @@ MCP-connected agents; keep it in sync with `crates/ddm-server/src/mcp.rs`.
   create), `manage_created` (token may fully manage services it created
   itself, even outside its `services` allowlist), `create_domain`,
   `browser_login` and `read_other_service_files`. Scoped tokens only ever
-  narrow permissions. A token can alternatively be minted with an OpenSSH
-  Ed25519 `public_key`; then no reusable bearer secret is handed out. The
-  response contains a `token_id`, which the client activates by calling
-  `POST /api/auth/token-key/challenge`, signing
+  narrow permissions. A token can alternatively be minted with a supported OpenSSH
+  `public_key` (`ssh-ed25519`, `ssh-rsa`, or
+  `ecdsa-sha2-nistp256`/`nistp384`/`nistp521`); then no reusable bearer secret
+  is handed out. The response contains a `token_id`, which the client activates
+  by calling `POST /api/auth/token-key/challenge`, signing
   `b"ddm/token-key-login/v1\0" + decoded_challenge` with the matching
   private key, and redeeming it at
-  `POST /api/auth/token-key/login` for a short-lived bearer credential.
+  `POST /api/auth/token-key/login` for a short-lived bearer credential. The
+  submitted signature is algorithm-native: raw 64-byte Ed25519, raw RSA
+  PKCS#1 v1.5 with SHA-256/SHA-512, or ASN.1 DER ECDSA with the curve's SHA-2
+  hash. The `ddm-client` executable implements this flow for OpenSSH files,
+  ssh-agent keys, and direct PKCS#11/TPM keys selected with a `pkcs11:` URI.
 - **Async operations**: long-running calls (git clone/pull, backup run,
   restores, command execution, systemd restarts) return an
   `execution_id`. Poll it with `execution_get` until `status` is
@@ -353,7 +358,7 @@ tar/tar.gz archives. Same auth and path protections as the file API.
 Mint short-lived tokens with the narrowest scope (`services`, `actions`,
 `ops`, `service_creates`, `manage_created`, `create_domain`,
 `browser_login`, `read_other_service_files`). For automation that can hold
-an Ed25519 private key, prefer `public_key` over a long-lived symmetric
+a hardware- or software-backed private key, prefer `public_key` over a long-lived symmetric
 bearer token: only short-lived activated credentials become bearer tokens.
 `browser_login:false` keeps the token usable as an
 API/MCP bearer credential but blocks exchanging it for a browser

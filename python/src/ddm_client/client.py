@@ -10,11 +10,15 @@ Usage:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import socket
+import struct
 import time
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
+from urllib.parse import unquote
 
 import httpx
 
@@ -26,13 +30,429 @@ class DdmError(Exception):
         self.message = message
 
 
+def _ssh_string(data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + data
+
+
+def _read_ssh_string(buf: bytes, pos: int) -> tuple[bytes, int]:
+    if len(buf) - pos < 4:
+        raise DdmError(0, "truncated SSH wire data")
+    n = struct.unpack(">I", buf[pos:pos + 4])[0]
+    pos += 4
+    if len(buf) - pos < n:
+        raise DdmError(0, "truncated SSH wire data")
+    return buf[pos:pos + n], pos + n
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    out = b""
+    while len(out) < n:
+        part = sock.recv(n - len(out))
+        if not part:
+            raise DdmError(0, "ssh-agent closed the connection")
+        out += part
+    return out
+
+
+def _agent_request(sock: socket.socket, payload: bytes) -> bytes:
+    sock.sendall(struct.pack(">I", len(payload)) + payload)
+    n = struct.unpack(">I", _recv_exact(sock, 4))[0]
+    if n > 1024 * 1024:
+        raise DdmError(0, "implausibly large ssh-agent response")
+    return _recv_exact(sock, n)
+
+
+def _openssh_public_blob(key_bytes: bytes) -> bytes | None:
+    try:
+        parts = key_bytes.decode().split()
+    except UnicodeDecodeError:
+        return None
+    if len(parts) < 2:
+        return None
+    kind = parts[0]
+    if kind not in {
+        "ssh-ed25519", "ssh-rsa", "rsa-sha2-256", "rsa-sha2-512",
+        "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+    }:
+        return None
+    try:
+        blob = base64.b64decode(parts[1].encode(), validate=True)
+        embedded, pos = _read_ssh_string(blob, 0)
+    except Exception:
+        return None
+    # RFC 8332 RSA keys keep "ssh-rsa" inside the key blob even when the
+    # signature algorithm is rsa-sha2-256/512.
+    expected = "ssh-rsa" if kind.startswith(("ssh-rsa", "rsa-sha2-")) else kind
+    if embedded.decode(errors="ignore") != expected:
+        return None
+    return blob
+
+
+def _agent_wire_signature_to_ddm(key_blob: bytes, wire: bytes) -> bytes:
+    """Convert an SSH-agent signature to DDM's algorithm-native encoding."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.utils import (
+            encode_dss_signature,
+        )
+
+        key_alg, pos = _read_ssh_string(key_blob, 0)
+        alg_raw, pos = _read_ssh_string(wire, 0)
+        blob, pos = _read_ssh_string(wire, pos)
+        if pos != len(wire):
+            raise ValueError("trailing data")
+        key_type = key_alg.decode()
+        alg = alg_raw.decode()
+    except (ValueError, UnicodeDecodeError, DdmError) as e:
+        raise DdmError(0, "malformed ssh-agent signature") from e
+
+    if key_type == "ssh-rsa":
+        if alg not in {"rsa-sha2-256", "rsa-sha2-512"}:
+            raise DdmError(
+                0,
+                "ssh-agent used a non-SHA-2 RSA signature; enable rsa-sha2 support",
+            )
+        return blob
+    if alg != key_type:
+        raise DdmError(0, "ssh-agent signature algorithm does not match the key")
+    if key_type == "ssh-ed25519":
+        if len(blob) != 64:
+            raise DdmError(0, "malformed Ed25519 ssh-agent signature")
+        return blob
+    if key_type.startswith("ecdsa-sha2-nistp"):
+        try:
+            r_raw, pos = _read_ssh_string(blob, 0)
+            s_raw, pos = _read_ssh_string(blob, pos)
+            if pos != len(blob):
+                raise ValueError("trailing data")
+            # OpenSSH encodes ECDSA r/s as mpints inside the signature blob;
+            # DDM uses the ASN.1 DER form emitted by OpenSSL/PKCS#11.
+            return encode_dss_signature(
+                int.from_bytes(r_raw, "big"), int.from_bytes(s_raw, "big"))
+        except (ValueError, DdmError) as e:
+            raise DdmError(0, "malformed ECDSA ssh-agent signature") from e
+    raise DdmError(0, f"unsupported ssh-agent key type {key_type}")
+
+
+def _sign_with_ssh_agent(public_key_path: str, message: bytes) -> bytes:
+    """Sign with a key held by ssh-agent (including PKCS#11/TPM-backed keys)."""
+    agent_path = os.environ.get("SSH_AUTH_SOCK")
+    if not agent_path:
+        raise DdmError(0, "SSH_AUTH_SOCK is not set for agent-backed token key")
+    try:
+        key_bytes = open(os.path.expanduser(public_key_path), "rb").read()
+    except OSError as e:
+        raise DdmError(0, f"cannot read token public key: {e}") from e
+    key_blob = _openssh_public_blob(key_bytes)
+    if key_blob is None:
+        raise DdmError(0, "token key is neither an OpenSSH private key nor a supported public key")
+
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10)
+            sock.connect(agent_path)
+            response = _agent_request(sock, b"\x0b")  # request identities
+            if not response or response[0] != 12:
+                raise DdmError(0, "ssh-agent did not return identities")
+            if len(response) < 5:
+                raise DdmError(0, "truncated ssh-agent identity response")
+            count = struct.unpack(">I", response[1:5])[0]
+            pos = 5
+            found = None
+            for _ in range(count):
+                blob, pos = _read_ssh_string(response, pos)
+                _comment, pos = _read_ssh_string(response, pos)
+                if blob == key_blob:
+                    found = blob
+                    break
+            if found is None:
+                raise DdmError(0, "token public key was not found in ssh-agent")
+
+            # SSH2_AGENTC_SIGN_REQUEST. Flag 2 asks RSA signers for
+            # rsa-sha2-256; it is ignored for Ed25519/ECDSA keys.
+            payload = (b"\x0d" + _ssh_string(found) + _ssh_string(message)
+                       + struct.pack(">I", 2))
+            response = _agent_request(sock, payload)
+            if not response:
+                raise DdmError(0, "empty ssh-agent sign response")
+            if response[0] == 5:
+                raise DdmError(0, "ssh-agent refused to sign the token challenge")
+            if response[0] != 14:
+                raise DdmError(0, "unexpected ssh-agent sign response")
+            wire, pos = _read_ssh_string(response, 1)
+            if pos != len(response):
+                raise DdmError(0, "trailing data in ssh-agent sign response")
+            return _agent_wire_signature_to_ddm(found, wire)
+    except OSError as e:
+        raise DdmError(0, f"cannot use ssh-agent: {e}") from e
+
+
+_PKCS11_KEY_TYPES = {"private"}
+_PKCS11_PATH_ATTRS = {"token", "serial", "object", "id", "type"}
+_PKCS11_QUERY_ATTRS = {"pin-value", "module-path"}
+
+# DER-encoded namedCurve object identifiers. PKCS#11 modules commonly expose
+# them on both public and private EC key objects.
+_PKCS11_EC_CURVES = {
+    bytes.fromhex("06082a8648ce3d030107"): ("nistp256", "SHA256"),
+    bytes.fromhex("06052b81040022"): ("nistp384", "SHA384"),
+    bytes.fromhex("06052b81040023"): ("nistp521", "SHA512"),
+}
+
+# DER DigestInfo prefix for SHA-256. CKM_RSA_PKCS expects this wrapper around
+# the digest when the token cannot hash internally with CKM_SHA256_RSA_PKCS.
+_SHA256_DIGESTINFO_PREFIX = bytes.fromhex(
+    "3031300d060960864801650304020105000420")
+
+
+def _parse_pkcs11_uri(uri: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Parse the RFC 7512 subset needed for selecting a private key."""
+    if not uri.lower().startswith("pkcs11:"):
+        raise DdmError(0, "PKCS#11 key reference must start with 'pkcs11:'")
+    path, _, query = uri[len("pkcs11:"):].partition("?")
+
+    def parse_parts(text: str, separator: str) -> dict[str, str]:
+        out = {}
+        for part in text.split(separator):
+            if not part:
+                continue
+            name, sep, value = part.partition("=")
+            if not sep:
+                raise DdmError(0, f"malformed PKCS#11 URI component: {part!r}")
+            name = unquote(name)
+            if name in out:
+                raise DdmError(0, f"duplicate PKCS#11 URI attribute {name!r}")
+            out[name] = unquote(value)
+        return out
+
+    attrs = parse_parts(path, ";")
+    query_attrs = parse_parts(query, "&") if query else {}
+    unknown = sorted(set(attrs) - _PKCS11_PATH_ATTRS)
+    if unknown:
+        raise DdmError(
+            0,
+            "unsupported PKCS#11 URI attribute(s): " + ", ".join(unknown),
+        )
+    unknown_query = sorted(set(query_attrs) - _PKCS11_QUERY_ATTRS)
+    if unknown_query:
+        raise DdmError(
+            0,
+            "unsupported PKCS#11 URI query attribute(s): "
+            + ", ".join(unknown_query),
+        )
+    key_type = attrs.get("type")
+    if key_type is not None and key_type not in _PKCS11_KEY_TYPES:
+        raise DdmError(0, "PKCS#11 token-key URI must select type=private")
+    return attrs, query_attrs
+
+
+def _pkcs11_id_bytes(value: str) -> bytes:
+    # PKCS#11 object IDs are bytes. Hex is the conventional representation in
+    # tools such as softhsm2-util, but plain ASCII labels are also common.
+    if len(value) % 2 == 0 and value and all(
+            c in "0123456789abcdefABCDEF" for c in value):
+        return bytes.fromhex(value)
+    return value.encode()
+
+
+def _pkcs11_serial_matches(token_serial: bytes, wanted: str) -> bool:
+    candidates = {wanted.encode()}
+    if len(wanted) % 2 == 0 and wanted and all(
+            c in "0123456789abcdefABCDEF" for c in wanted):
+        candidates.add(bytes.fromhex(wanted))
+    return token_serial in candidates
+
+
+def _pkcs11_select_token(lib: Any, attrs: dict[str, str]) -> Any:
+    try:
+        tokens = list(lib.get_tokens(token_label=attrs.get("token")))
+    except Exception as e:
+        raise DdmError(0, f"cannot enumerate PKCS#11 tokens: {e}") from e
+    if attrs.get("serial") is not None:
+        tokens = [t for t in tokens
+                  if _pkcs11_serial_matches(t.serial, attrs["serial"])]
+    if not tokens:
+        raise DdmError(0, "no PKCS#11 token matches the token-key URI")
+    if len(tokens) > 1:
+        labels = ", ".join(repr(t.label) for t in tokens[:5])
+        raise DdmError(
+            0,
+            "more than one PKCS#11 token matches; add token=... or serial=... "
+            f"(candidates: {labels})",
+        )
+    return tokens[0]
+
+
+def _pkcs11_ec_params(session: Any, key: Any, pkcs11: Any) -> bytes | None:
+    try:
+        return bytes(key[pkcs11.Attribute.EC_PARAMS])
+    except Exception:
+        pass
+
+    # Some modules omit EC_PARAMS from the private-key object. The matching
+    # public key normally has the same CKA_ID and carries the parameters.
+    try:
+        key_id = key.id
+    except Exception:
+        key_id = None
+    objects = session.get_objects({
+        pkcs11.Attribute.CLASS: pkcs11.ObjectClass.PUBLIC_KEY,
+        pkcs11.Attribute.KEY_TYPE: pkcs11.KeyType.EC,
+    })
+    for obj in objects:
+        try:
+            if key_id is not None and obj.id != key_id:
+                continue
+            return bytes(obj[pkcs11.Attribute.EC_PARAMS])
+        except Exception:
+            continue
+    return None
+
+
+def _pkcs11_operation_pin(key: Any, pin: str | None,
+                          pkcs11: Any) -> dict[str, str]:
+    # Keys with CKA_ALWAYS_AUTHENTICATE (common for policy-backed TPM keys)
+    # require the PIN to be reaffirmed for every signature. Passing it for
+    # ordinary keys would perform a redundant login and some modules reject
+    # that as CKR_USER_ALREADY_LOGGED_IN.
+    if pin is None:
+        return {}
+    try:
+        if key[pkcs11.Attribute.ALWAYS_AUTHENTICATE]:
+            return {"pin": pin}
+    except Exception:
+        pass
+    return {}
+
+
+def _pkcs11_sign_rsa(key: Any, message: bytes, pkcs11: Any,
+                      pin: str | None = None) -> bytes:
+    try:
+        return key.sign(message, mechanism=pkcs11.Mechanism.SHA256_RSA_PKCS,
+                        **_pkcs11_operation_pin(key, pin, pkcs11))
+    except (pkcs11.MechanismInvalid, pkcs11.FunctionNotSupported):
+        pass
+    digest_info = _SHA256_DIGESTINFO_PREFIX + hashlib.sha256(message).digest()
+    return key.sign(digest_info, mechanism=pkcs11.Mechanism.RSA_PKCS,
+                    **_pkcs11_operation_pin(key, pin, pkcs11))
+
+
+def _pkcs11_sign_ecdsa(session: Any, key: Any, message: bytes,
+                       pkcs11: Any, pin: str | None = None) -> bytes:
+    params = _pkcs11_ec_params(session, key, pkcs11)
+    curve = _PKCS11_EC_CURVES.get(params or b"")
+    if curve is None:
+        raise DdmError(
+            0,
+            "unsupported or unknown PKCS#11 ECDSA curve; use nistp256, "
+            "nistp384, or nistp521",
+        )
+    _curve_name, hash_name = curve
+    hash_mechanism = getattr(pkcs11.Mechanism, f"ECDSA_{hash_name}")
+    try:
+        raw = key.sign(message, mechanism=hash_mechanism,
+                       **_pkcs11_operation_pin(key, pin, pkcs11))
+    except (pkcs11.MechanismInvalid, pkcs11.FunctionNotSupported):
+        digest = hashlib.new(hash_name.lower(), message).digest()
+        raw = key.sign(digest, mechanism=pkcs11.Mechanism.ECDSA,
+                       **_pkcs11_operation_pin(key, pin, pkcs11))
+    try:
+        # PKCS#11 returns ECDSA as fixed-width r || s. DDM uses the ASN.1 DER
+        # form used by OpenSSL, OpenSSH private keys, and most crypto APIs.
+        from pkcs11.util.ec import encode_ecdsa_signature
+        return encode_ecdsa_signature(raw)
+    except Exception as e:
+        raise DdmError(0, "PKCS#11 token returned a malformed ECDSA signature") from e
+
+
+def _sign_with_pkcs11(uri: str, message: bytes,
+                      module_path: str | None = None,
+                      pin: str | bytes | None = None) -> bytes:
+    """Sign directly with a private key object in a PKCS#11 token."""
+    attrs, query = _parse_pkcs11_uri(uri)
+    module_path = (module_path or query.get("module-path")
+                   or os.environ.get("DDM_PKCS11_MODULE")
+                   or os.environ.get("PKCS11_MODULE"))
+    if not module_path:
+        raise DdmError(
+            0,
+            "PKCS#11 token keys require --pkcs11-module, DDM_PKCS11_MODULE, "
+            "PKCS11_MODULE, or module-path in the URI",
+        )
+    if pin is None:
+        pin = query.get("pin-value", os.environ.get("DDM_PKCS11_PIN"))
+    if pin == "":
+        pin = None
+    if isinstance(pin, bytes):
+        try:
+            pin = pin.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise DdmError(0, "PKCS#11 PIN bytes must be valid UTF-8") from e
+
+    try:
+        import pkcs11
+    except ImportError as e:
+        raise DdmError(0, "python-pkcs11 is required for PKCS#11 token keys") from e
+
+    try:
+        lib = pkcs11.lib(os.path.expanduser(module_path))
+        token = _pkcs11_select_token(lib, attrs)
+        object_id = (_pkcs11_id_bytes(attrs["id"])
+                     if attrs.get("id") is not None else None)
+        with token.open(user_pin=pin) as session:
+            try:
+                key = session.get_key(
+                    object_class=pkcs11.ObjectClass.PRIVATE_KEY,
+                    label=attrs.get("object"),
+                    id=object_id,
+                )
+            except pkcs11.NoSuchKey as e:
+                hint = ("; the token may require a user PIN"
+                        if pin is None else "")
+                raise DdmError(
+                    0,
+                    "no PKCS#11 private key matches the URI" + hint,
+                ) from e
+            except pkcs11.MultipleObjectsReturned as e:
+                raise DdmError(
+                    0,
+                    "more than one PKCS#11 private key matches; add object=... "
+                    "or id=... to the URI",
+                ) from e
+
+            if key.key_type == pkcs11.KeyType.RSA:
+                return _pkcs11_sign_rsa(key, message, pkcs11, pin=pin)
+            if key.key_type == pkcs11.KeyType.EC:
+                return _pkcs11_sign_ecdsa(session, key, message, pkcs11, pin=pin)
+            if key.key_type == pkcs11.KeyType.EC_EDWARDS:
+                try:
+                    return key.sign(message, mechanism=pkcs11.Mechanism.EDDSA,
+                                    **_pkcs11_operation_pin(key, pin, pkcs11))
+                except pkcs11.MechanismParamInvalid:
+                    # Some PKCS#11 v3 modules require explicit pure-EdDSA
+                    # parameters rather than a missing parameter block.
+                    return key.sign(message, mechanism=pkcs11.Mechanism.EDDSA,
+                                    mechanism_param=(False, None),
+                                    **_pkcs11_operation_pin(key, pin, pkcs11))
+            raise DdmError(
+                0,
+                f"unsupported PKCS#11 key type {key.key_type.name}; use RSA, "
+                "ECDSA nistp256/384/521, or Ed25519",
+            )
+    except DdmError:
+        raise
+    except (pkcs11.PKCS11Error, OSError) as e:
+        raise DdmError(0, f"PKCS#11 token-key signing failed: {e}") from e
+
+
 @dataclass
 class DdmClient:
     base_url: str
     token: str = ""
     timeout: float = 30.0
-    _token_key_auth: tuple[str, str, str | bytes | None] | None = field(
-        default=None, init=False, repr=False)
+    _token_key_auth: tuple[
+        str, str, str | bytes | None, str | None, str | bytes | None
+    ] | None = field(default=None, init=False, repr=False)
     _token_key_expires_at: float = field(default=0, init=False, repr=False)
     _token_key_refreshing: bool = field(default=False, init=False, repr=False)
 
@@ -47,10 +467,14 @@ class DdmClient:
         if (not self._token_key_auth or self._token_key_refreshing
                 or time.time() < self._token_key_expires_at - 30):
             return
-        token_id, key_path, password = self._token_key_auth
+        token_id, key_path, password, pkcs11_module, pkcs11_pin = (
+            self._token_key_auth)
         self._token_key_refreshing = True
         try:
-            self.activate_token_key(token_id, key_path, password)
+            self.activate_token_key(
+                token_id, key_path, password,
+                pkcs11_module=pkcs11_module, pkcs11_pin=pkcs11_pin,
+            )
         finally:
             self._token_key_refreshing = False
 
@@ -107,9 +531,19 @@ class DdmClient:
         self.token = r["token"]
         return r
 
-    def activate_token_key(self, token_id: str, private_key_path: str,
-                           password: str | bytes | None = None) -> dict:
-        """Activate a public-key-bound token using an OpenSSH Ed25519 key.
+    def activate_token_key(
+            self, token_id: str, private_key_path: str,
+            password: str | bytes | None = None, *,
+            pkcs11_module: str | None = None,
+            pkcs11_pin: str | bytes | None = None) -> dict:
+        """Activate a public-key-bound token using a private key.
+
+        RSA, ECDSA nistp256/nistp384/nistp521 and Ed25519 keys are
+        supported. `private_key_path` can be an OpenSSH private key, an
+        OpenSSH public key whose private half is held by ssh-agent, or a
+        PKCS#11 URI such as `pkcs11:token=mytoken;object=mykey;type=private`.
+        PKCS#11 signing happens inside the token and supports RSA, ECDSA and
+        EdDSA mechanisms commonly exposed by TPM/HSM modules.
 
         `token_id` is the id returned when the token was minted. No reusable
         bearer secret is involved: this method signs the server's one-time
@@ -117,27 +551,43 @@ class DdmClient:
         activation parameters are kept in client memory so the credential can
         be renewed automatically shortly before it expires.
         """
+        use_pkcs11 = private_key_path.lower().startswith("pkcs11:")
         try:
-            from cryptography.hazmat.primitives.serialization import (
-                load_ssh_private_key,
-            )
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
             from cryptography.hazmat.primitives.asymmetric.ed25519 import (
                 Ed25519PrivateKey,
+            )
+            from cryptography.hazmat.primitives.serialization import (
+                load_ssh_private_key,
             )
         except ImportError as e:  # pragma: no cover - dependency is declared
             raise DdmError(0, "cryptography is required for token-key login") from e
 
-        try:
-            key_bytes = open(os.path.expanduser(private_key_path), "rb").read()
-        except OSError as e:
-            raise DdmError(0, f"cannot read token key: {e}") from e
-        pw = password.encode() if isinstance(password, str) else password
-        try:
-            key = load_ssh_private_key(key_bytes, password=pw)
-        except (TypeError, ValueError) as e:
-            raise DdmError(0, f"cannot load OpenSSH private key: {e}") from e
-        if not isinstance(key, Ed25519PrivateKey):
-            raise DdmError(0, "token-key login requires an Ed25519 private key")
+        key = None
+        if not use_pkcs11:
+            try:
+                key_bytes = open(os.path.expanduser(private_key_path), "rb").read()
+            except OSError as e:
+                raise DdmError(0, f"cannot read token key: {e}") from e
+            pw = password.encode() if isinstance(password, str) else password
+            try:
+                key = load_ssh_private_key(key_bytes, password=pw)
+            except (TypeError, ValueError) as e:
+                if _openssh_public_blob(key_bytes) is None:
+                    raise DdmError(0, f"cannot load OpenSSH private key: {e}") from e
+                # A .pub file means the private half may live in ssh-agent — the
+                # normal arrangement for non-exportable PKCS#11/TPM-backed keys.
+                key = None
+            if key is not None:
+                supported = isinstance(key, (Ed25519PrivateKey, rsa.RSAPrivateKey,
+                                             ec.EllipticCurvePrivateKey))
+                if not supported:
+                    raise DdmError(
+                        0,
+                        "token-key login requires an RSA, ECDSA (nistp256/384/521), "
+                        "or Ed25519 private key",
+                    )
 
         ch = self.token_key_challenge(token_id)
         raw = ch["challenge"]
@@ -146,12 +596,37 @@ class DdmClient:
         # Domain-separation prefix enforced by the server; clients never sign
         # an attacker-chosen raw message merely because it fits in 32 bytes.
         signed = b"ddm/token-key-login/v1\0" + challenge
-        sig = base64.urlsafe_b64encode(key.sign(signed)).decode().rstrip("=")
+        if use_pkcs11:
+            signature = _sign_with_pkcs11(
+                private_key_path, signed,
+                module_path=pkcs11_module, pin=pkcs11_pin,
+            )
+        elif key is None:
+            signature = _sign_with_ssh_agent(private_key_path, signed)
+        elif isinstance(key, Ed25519PrivateKey):
+            signature = key.sign(signed)
+        elif isinstance(key, rsa.RSAPrivateKey):
+            # The server accepts rsa-sha2-256 and rsa-sha2-512; SHA-256 is the
+            # widely implemented default for TPM/PKCS#11 signers.
+            signature = key.sign(signed, padding.PKCS1v15(), hashes.SHA256())
+        elif isinstance(key.curve, ec.SECP256R1):
+            signature = key.sign(signed, ec.ECDSA(hashes.SHA256()))
+        elif isinstance(key.curve, ec.SECP384R1):
+            signature = key.sign(signed, ec.ECDSA(hashes.SHA384()))
+        elif isinstance(key.curve, ec.SECP521R1):
+            signature = key.sign(signed, ec.ECDSA(hashes.SHA512()))
+        else:
+            raise DdmError(
+                0,
+                "unsupported ECDSA curve; use nistp256, nistp384, or nistp521",
+            )
+        sig = base64.urlsafe_b64encode(signature).decode().rstrip("=")
         r = self.token_key_login(ch["challenge_id"], sig)
         # Activated credentials are capped server-side (currently at one
         # hour). Keep the activation material in-process so unattended
         # automation can transparently re-sign a fresh one-time challenge.
-        self._token_key_auth = (token_id, private_key_path, password)
+        self._token_key_auth = (
+            token_id, private_key_path, password, pkcs11_module, pkcs11_pin)
         self._token_key_expires_at = float(r.get("expires_at") or 0)
         return r
 

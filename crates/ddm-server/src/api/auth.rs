@@ -161,9 +161,10 @@ pub struct TokenRequest {
     /// Optional human label shown in the token list (max 80 chars).
     #[serde(default)]
     pub name: Option<String>,
-    /// Optional OpenSSH Ed25519 public key (`ssh-ed25519 ...`). When set,
-    /// no bearer secret is returned: the minted record is key-bound and is
-    /// activated by signing a one-time challenge with the private key.
+    /// Optional supported OpenSSH public key (`ssh-ed25519`, `ssh-rsa`, or
+    /// `ecdsa-sha2-nistp256/384/521`). When set, no bearer secret is returned:
+    /// the minted record is key-bound and is activated by signing a one-time
+    /// challenge with the private key.
     #[serde(default)]
     pub public_key: Option<String>,
 }
@@ -207,8 +208,7 @@ pub async fn issue_token(
     // Validate input syntax up front so malformed keys are a client error
     // (the agent validates again authoritatively before minting).
     if let Some(key) = req.public_key.as_deref() {
-        crate::agent::core::parse_ssh_ed25519_public_key(key)
-            .map_err(|e| bad_request(format!("{e:#}")))?;
+        crate::agent::core::parse_ssh_public_key(key).map_err(|e| bad_request(format!("{e:#}")))?;
     }
     // The agent verifies the parent token, intersects scopes and caps the
     // lifetime itself — the server cannot widen or extend what it relays.
@@ -461,8 +461,10 @@ pub async fn token_key_challenge(
 #[derive(Deserialize)]
 pub struct TokenKeyLoginRequest {
     pub challenge_id: String,
-    /// Raw Ed25519 signature over `b"ddm/token-key-login/v1\0" +
-    /// challenge`, base64url or standard base64 encoded.
+    /// Raw signature over `b"ddm/token-key-login/v1\0" + challenge`,
+    /// base64url or standard base64 encoded. Ed25519 uses its raw 64-byte
+    /// signature, RSA a raw PKCS#1 v1.5 SHA-256/SHA-512 signature, and ECDSA
+    /// the usual ASN.1 DER encoding with the curve-mandated SHA-2 hash.
     pub signature: String,
 }
 

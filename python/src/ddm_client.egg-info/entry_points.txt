@@ -1,2 +1,3 @@
 [console_scripts]
 ddm = ddm_client.cli:main
+ddm-client = ddm_client.cli:main

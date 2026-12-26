@@ -591,8 +591,113 @@ fn openssh_ed25519_public_key(key: &ed25519_dalek::VerifyingKey) -> String {
     )
 }
 
+fn append_ssh_mpint(wire: &mut Vec<u8>, bytes: &[u8]) {
+    let mut body = Vec::with_capacity(bytes.len() + 1);
+    if bytes.first().is_some_and(|b| b & 0x80 != 0) {
+        body.push(0);
+    }
+    body.extend_from_slice(bytes);
+    wire.extend_from_slice(&ssh_string(&body));
+}
+
+fn openssh_rsa_public_key(key: &rsa::PublicKey) -> String {
+    use base64::Engine;
+    use rsa::traits::PublicKeyParts;
+    let mut wire = ssh_string(b"ssh-rsa");
+    append_ssh_mpint(&mut wire, &key.e_bytes());
+    append_ssh_mpint(&mut wire, &key.n_bytes());
+    format!(
+        "ssh-rsa {} ddm-test",
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    )
+}
+
+fn openssh_ecdsa_public_key(kind: &str, curve: &str, sec1_point: &[u8]) -> String {
+    use base64::Engine;
+    let mut wire = ssh_string(kind.as_bytes());
+    wire.extend_from_slice(&ssh_string(curve.as_bytes()));
+    wire.extend_from_slice(&ssh_string(sec1_point));
+    format!(
+        "{} {} ddm-test",
+        kind,
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    )
+}
+
+enum TestTokenKey {
+    Ed25519(ed25519_dalek::SigningKey),
+    Rsa { key: rsa::PrivateKey, sha512: bool },
+    EcdsaP256(p256::ecdsa::SigningKey),
+    EcdsaP384(p384::ecdsa::SigningKey),
+    EcdsaP521(p521::ecdsa::SigningKey),
+}
+
+impl TestTokenKey {
+    fn public_key(&self) -> String {
+        match self {
+            Self::Ed25519(key) => openssh_ed25519_public_key(&key.verifying_key()),
+            Self::Rsa { key, .. } => openssh_rsa_public_key(&key.to_public_key()),
+            Self::EcdsaP256(key) => openssh_ecdsa_public_key(
+                "ecdsa-sha2-nistp256",
+                "nistp256",
+                key.verifying_key().to_sec1_point(false).as_bytes(),
+            ),
+            Self::EcdsaP384(key) => openssh_ecdsa_public_key(
+                "ecdsa-sha2-nistp384",
+                "nistp384",
+                key.verifying_key().to_sec1_point(false).as_bytes(),
+            ),
+            Self::EcdsaP521(key) => openssh_ecdsa_public_key(
+                "ecdsa-sha2-nistp521",
+                "nistp521",
+                key.verifying_key().to_sec1_point(false).as_bytes(),
+            ),
+        }
+    }
+
+    fn sign(&self, message: &[u8]) -> String {
+        use base64::Engine;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        match self {
+            Self::Ed25519(key) => {
+                use ed25519_dalek::Signer;
+                b64(&key.sign(message).to_bytes())
+            }
+            Self::Rsa { key, sha512 } => {
+                use rsa::signature::Signer;
+                if *sha512 {
+                    let signing = rsa::pkcs1v15::SigningKey::<sha2v11::Sha512>::new(key.clone());
+                    let sig: rsa::pkcs1v15::Signature = signing.sign(message);
+                    let bytes: Box<[u8]> = sig.into();
+                    b64(&bytes)
+                } else {
+                    let signing = rsa::pkcs1v15::SigningKey::<sha2v11::Sha256>::new(key.clone());
+                    let sig: rsa::pkcs1v15::Signature = signing.sign(message);
+                    let bytes: Box<[u8]> = sig.into();
+                    b64(&bytes)
+                }
+            }
+            Self::EcdsaP256(key) => {
+                use p256::ecdsa::signature::Signer;
+                let sig: p256::ecdsa::Signature = key.sign(message);
+                b64(sig.to_der().as_ref())
+            }
+            Self::EcdsaP384(key) => {
+                use p384::ecdsa::signature::Signer;
+                let sig: p384::ecdsa::Signature = key.sign(message);
+                b64(sig.to_der().as_ref())
+            }
+            Self::EcdsaP521(key) => {
+                use p521::ecdsa::signature::Signer;
+                let sig: p521::ecdsa::Signature = key.sign(message);
+                b64(sig.to_der().as_ref())
+            }
+        }
+    }
+}
+
 /// Key-bound tokens mint no bearer secret. Activation is a one-shot
-/// challenge signed by the registered Ed25519 private key; the resulting
+/// challenge signed by the registered private key; the resulting
 /// short-lived credential carries the original grant's scope. Revoking the
 /// grant prevents further activations.
 #[tokio::test]
@@ -826,6 +931,135 @@ async fn key_bound_token_challenge_login() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
 
+#[tokio::test]
+async fn key_bound_token_supports_rsa_and_ecdsa_key_types() {
+    use base64::Engine;
+    use rand::RngCore;
+
+    let h = harness().await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    let mut rng = rand10::rng();
+    use p256::elliptic_curve::Generate;
+
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let ed25519 = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let rsa = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+    let rsa1024 = rsa::PrivateKey::new(&mut rng, 1024).unwrap();
+    let cases = vec![
+        ("ssh-ed25519", TestTokenKey::Ed25519(ed25519)),
+        (
+            "rsa-sha2-256",
+            TestTokenKey::Rsa {
+                key: rsa.clone(),
+                sha512: false,
+            },
+        ),
+        (
+            "rsa-sha2-512",
+            TestTokenKey::Rsa {
+                key: rsa,
+                sha512: true,
+            },
+        ),
+        (
+            "ecdsa-sha2-nistp256",
+            TestTokenKey::EcdsaP256(p256::ecdsa::SigningKey::generate_from_rng(&mut rng)),
+        ),
+        (
+            "ecdsa-sha2-nistp384",
+            TestTokenKey::EcdsaP384(p384::ecdsa::SigningKey::generate_from_rng(&mut rng)),
+        ),
+        (
+            "ecdsa-sha2-nistp521",
+            TestTokenKey::EcdsaP521(p521::ecdsa::SigningKey::generate_from_rng(&mut rng)),
+        ),
+    ];
+
+    let weak_rsa = openssh_rsa_public_key(&rsa1024.to_public_key());
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token",
+        Some(&admin),
+        Some(serde_json::json!({"ttl_minutes": 30, "public_key": weak_rsa})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "RSA-1024 key accepted at mint: {j}"
+    );
+
+    for (name, key) in cases {
+        let public_key = key.public_key();
+        let (st, _, j) = call(
+            &h.app,
+            "POST",
+            "/api/auth/token",
+            Some(&admin),
+            Some(serde_json::json!({
+                "ttl_minutes": 30,
+                "services": ["svc_a"],
+                "public_key": public_key,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{name} mint failed: {j}");
+        let token_id = j
+            .pointer("/data/token_id")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        let (st, _, j) = call(
+            &h.app,
+            "POST",
+            "/api/auth/token-key/challenge",
+            None,
+            Some(serde_json::json!({"token_id": token_id})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{name} challenge failed: {j}");
+        let challenge_id = j
+            .pointer("/data/challenge_id")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(
+                j.pointer("/data/challenge")
+                    .and_then(|v| v.as_str())
+                    .unwrap(),
+            )
+            .unwrap();
+        let message = crate::agent::core::token_key_signing_message(&challenge);
+        let signature = key.sign(&message);
+
+        let (st, _, j) = call(
+            &h.app,
+            "POST",
+            "/api/auth/token-key/login",
+            None,
+            Some(serde_json::json!({
+                "challenge_id": challenge_id,
+                "signature": signature,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{name} activation failed: {j}");
+        let activated = j
+            .pointer("/data/token")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        assert!(!activated.is_empty(), "{name} returned an empty credential");
+        let (st, _, j) = call(&h.app, "GET", "/api/services", Some(&activated), None).await;
+        assert_eq!(st, StatusCode::OK, "{name} credential rejected: {j}");
+        assert_eq!(service_names(&j), vec!["svc_a"], "{name} lost its scope");
+    }
+}
+
 /// Creation caps and manage-created ownership are keyed by the grant's
 /// original jti. Re-activating a key-bound token must not reset the cap,
 /// and the activated credential must retain access to the service it
@@ -1013,11 +1247,11 @@ async fn key_bound_token_password_rotation_revokes_grant() {
 }
 
 #[tokio::test]
-async fn key_bound_token_rejects_non_ed25519_or_malformed_keys() {
+async fn key_bound_token_rejects_unsupported_or_malformed_keys() {
     let h = harness().await;
     let (_, admin) = login(&h.app, "admin", PASSWORD).await;
     for key in [
-        "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB test",
+        "ssh-dss AAAA test",
         "ssh-ed25519 not-base64 test",
         "ed25519 AAAA test",
     ] {

@@ -578,10 +578,10 @@ pub enum CryptoOp {
         /// parent's scope doesn't carry it.
         read_other_service_files: bool,
         name: Option<String>,
-        /// Optional OpenSSH Ed25519 public key (`ssh-ed25519 ...`). When
-        /// present, no bearer secret is handed out: the record is a
-        /// key-bound grant and the private key must sign a challenge to
-        /// obtain a short-lived API bearer token.
+        /// Optional supported OpenSSH public key (`ssh-ed25519`, `ssh-rsa`, or
+        /// `ecdsa-sha2-nistp256/384/521`). When present, no bearer secret is
+        /// handed out: the record is a key-bound grant and the private key
+        /// must sign a challenge to obtain a short-lived API bearer token.
         #[serde(default)]
         public_key: Option<String>,
     },
@@ -635,8 +635,9 @@ pub enum CryptoOp {
     /// Redeem a signed token challenge for a short-lived bearer credential.
     TokenKeyLogin {
         challenge_id: String,
-        /// base64url or standard-base64 encoded raw Ed25519 signature over
-        /// `b"ddm/token-key-login/v1\0" + challenge`.
+        /// base64url or standard-base64 encoded algorithm-native signature over
+        /// `b"ddm/token-key-login/v1\0" + challenge` (raw Ed25519, raw RSA
+        /// PKCS#1 v1.5 SHA-256/SHA-512, or ASN.1 DER ECDSA).
         signature: String,
     },
     /// Admin: return all users (the agent owns users.yaml).
@@ -912,7 +913,7 @@ pub struct TokenRecord {
     /// survive password rotation, just like ordinary JWTs.
     #[serde(default)]
     pub sv: u64,
-    /// Normalized OpenSSH Ed25519 public key for asymmetrically activated
+    /// Normalized OpenSSH public key for asymmetrically activated
     /// tokens. Presence means this record is not itself bearer-usable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,

@@ -22,6 +22,7 @@ npm run build        # esbuild → dist/bundle.js
 cd ../python
 pip install -e '.[dev]'
 pytest -q
+./build-executable.sh   # optional standalone python/dist/ddm-client
 ```
 
 CI (`.github/workflows/ci.yml`) runs all of the above.
@@ -31,7 +32,7 @@ CI (`.github/workflows/ci.yml`) runs all of the above.
 - `crates/ddm-server/src/` — backend modules (see ARCHITECTURE.md table).
 - `crates/ddm-server/src/api/` — REST + WS handlers.
 - `web/src/` — Lit components; `api.ts` is the typed REST/WS client.
-- `python/src/ddm_client/` — `client.py` (library), `cli.py` (`ddm`).
+- `python/src/ddm_client/` — `client.py` (library), `cli.py` (`ddm-client`/`ddm`).
 
 ## Running locally without Docker
 
