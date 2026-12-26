@@ -124,6 +124,7 @@ mod tests {
             compose_policy: None,
             token_version: 0,
             restrictions: crate::users::UserRestrictions::default(),
+            passkeys: vec![],
         }
     }
 
@@ -219,6 +220,7 @@ mod security_tests {
             compose_policy: None,
             token_version: 0,
             restrictions: crate::users::UserRestrictions::default(),
+            passkeys: vec![],
         }
     }
 

@@ -12,15 +12,66 @@ use crate::protocol::{EventMessage, ServerMessage};
 use crate::services::{self as svc_ops, Service};
 use crate::users::{self, User, UsersFile};
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
+use ed25519_dalek::{Signature, VerifyingKey};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use webauthn_rs::prelude::{
+    PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    Url, Webauthn, WebauthnBuilder,
+};
 
 const MAX_FILE_WRITE: usize = 4 * 1024 * 1024;
 /// Upper bound for minted-token lifetimes: 10 years in minutes.
 const MAX_MINT_TTL_MINUTES: i64 = 5_256_000;
+/// Passkey ceremonies are one-time and short-lived. The authenticator-side
+/// timeout remains the WebAuthn default; this is the server-side state cap.
+const PASSKEY_CEREMONY_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Token public-key challenges are deliberately shorter than interactive
+/// passkey ceremonies because automation signs them immediately.
+const TOKEN_KEY_CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Bearer credentials derived from a key-bound token are intentionally
+/// short-lived; the long-lived grant can only be exercised by the key.
+const TOKEN_KEY_SESSION_TTL_SECS: i64 = 3600;
+/// Domain separation for token-key signatures. Clients sign this prefix
+/// plus the random server challenge, never an attacker-chosen raw message.
+const TOKEN_KEY_SIGNATURE_DOMAIN: &[u8] = b"ddm/token-key-login/v1\0";
+/// Pending-ceremony maps are agent-memory only; bound them so unauthenticated
+/// endpoints cannot turn them into a memory growth vector.
+const MAX_PENDING_PASSKEY_CEREMONIES: usize = 256;
+/// Interactive ceremonies are unfinished by design while users touch their
+/// authenticator; still cap them per principal/IP so a public endpoint cannot
+/// fill the global table and lock everyone else out.
+const MAX_PENDING_PASSKEY_CEREMONIES_PER_USER: usize = 4;
+const MAX_PENDING_PASSKEY_CEREMONIES_PER_IP: usize = 16;
+const MAX_PENDING_TOKEN_KEY_CHALLENGES: usize = 4096;
+/// A single key-bound grant only needs one outstanding automation attempt;
+/// a small per-grant cap prevents challenge spam for one leaked id from
+/// starving every other activation.
+const MAX_PENDING_CHALLENGES_PER_TOKEN: usize = 8;
+
+struct PendingPasskeyRegistration {
+    user: String,
+    label: Option<String>,
+    state: PasskeyRegistration,
+    created: std::time::Instant,
+}
+
+struct PendingPasskeyAuthentication {
+    user: String,
+    ip: Option<String>,
+    state: PasskeyAuthentication,
+    created: std::time::Instant,
+}
+
+struct PendingTokenKeyChallenge {
+    token_id: String,
+    challenge: Vec<u8>,
+    created: std::time::Instant,
+}
 
 /// An authorized streaming upload: the target and the caller are resolved
 /// and checked before any payload is accepted.
@@ -161,6 +212,12 @@ pub struct AgentCore {
     /// Short opaque agent tokens (`<config_dir>/short-tokens.json`) mapped
     /// to the JWT they stand in for — long JWTs are error-prone to paste.
     short_tokens: Mutex<ShortTokenMap>,
+    /// In-flight passkey registrations/authentications. These must remain
+    /// server-side (and inside the trust root) to prevent challenge replay.
+    passkey_registrations: Mutex<HashMap<String, PendingPasskeyRegistration>>,
+    passkey_authentications: Mutex<HashMap<String, PendingPasskeyAuthentication>>,
+    /// One-time challenges for public-key-bound token activation.
+    token_key_challenges: Mutex<HashMap<String, PendingTokenKeyChallenge>>,
 }
 
 /// A minted short token and the JWT it resolves to. `exp` mirrors the
@@ -247,6 +304,104 @@ impl TokenBook {
     }
 }
 
+/// Decode either standard base64 or base64url, with or without padding.
+fn decode_b64_any(input: &str) -> Result<Vec<u8>> {
+    let s = input.trim();
+    for engine in [
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+    ] {
+        if let Ok(v) = engine.decode(s) {
+            return Ok(v);
+        }
+    }
+    bail!("invalid base64")
+}
+
+fn read_ssh_string<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    if buf.len().saturating_sub(*pos) < 4 {
+        bail!("truncated OpenSSH key");
+    }
+    let len = u32::from_be_bytes(buf[*pos..*pos + 4].try_into().unwrap()) as usize;
+    *pos += 4;
+    if buf.len().saturating_sub(*pos) < len {
+        bail!("truncated OpenSSH key");
+    }
+    let out = &buf[*pos..*pos + len];
+    *pos += len;
+    Ok(out)
+}
+
+/// Parse and normalize an OpenSSH Ed25519 public key. Comments are stripped;
+/// the returned tuple is `(raw public key, normalized one-line public key)`.
+pub(crate) fn parse_ssh_ed25519_public_key(input: &str) -> Result<([u8; 32], String)> {
+    let mut parts = input.split_whitespace();
+    let kind = parts.next().unwrap_or_default();
+    let encoded = parts.next().unwrap_or_default();
+    if kind != "ssh-ed25519" || encoded.is_empty() {
+        bail!("public_key must be an OpenSSH ssh-ed25519 key");
+    }
+    let wire = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .context("invalid OpenSSH public key base64")?;
+    let mut pos = 0usize;
+    let alg = read_ssh_string(&wire, &mut pos)?;
+    if alg != b"ssh-ed25519" {
+        bail!("OpenSSH key payload is not ssh-ed25519");
+    }
+    let key = read_ssh_string(&wire, &mut pos)?;
+    if pos != wire.len() {
+        bail!("unexpected trailing data in OpenSSH key");
+    }
+    let raw: [u8; 32] = key
+        .try_into()
+        .map_err(|_| anyhow!("ssh-ed25519 public key must be 32 bytes"))?;
+    let key = VerifyingKey::from_bytes(&raw).context("invalid Ed25519 public key")?;
+    if key.is_weak() {
+        bail!("ssh-ed25519 public key is weak/small-order");
+    }
+    let normalized = format!(
+        "ssh-ed25519 {}",
+        base64::engine::general_purpose::STANDARD.encode(&wire)
+    );
+    Ok((raw, normalized))
+}
+
+/// Message the Ed25519 key must sign for token activation: a domain
+/// separation prefix followed by the decoded one-time challenge bytes.
+pub(crate) fn token_key_signing_message(challenge: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(TOKEN_KEY_SIGNATURE_DOMAIN.len() + challenge.len());
+    out.extend_from_slice(TOKEN_KEY_SIGNATURE_DOMAIN);
+    out.extend_from_slice(challenge);
+    out
+}
+
+fn verify_ed25519_signature(public_key: &str, message: &[u8], signature_b64: &str) -> Result<bool> {
+    let (raw, _) = parse_ssh_ed25519_public_key(public_key)?;
+    let key = VerifyingKey::from_bytes(&raw).context("invalid Ed25519 public key")?;
+    let sig_bytes = decode_b64_any(signature_b64)?;
+    let sig_raw: [u8; 64] = sig_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("Ed25519 signature must be 64 bytes"))?;
+    let sig = Signature::from_bytes(&sig_raw);
+    // Strict verification rejects small-order public keys and signature R
+    // values; ordinary RFC verification is malleable for such adversarial
+    // keys, which matters because users paste the public key into the grant.
+    Ok(key.verify_strict(message, &sig).is_ok())
+}
+
+fn random_urlsafe(len: usize) -> String {
+    use rand::Rng;
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut rng = rand::thread_rng();
+    (0..len)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
 impl AgentCore {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -290,6 +445,9 @@ impl AgentCore {
             last_webhook_sync: Mutex::new(None),
             tokens: Mutex::new(TokenBook::load(tokens_path)),
             short_tokens: Mutex::new(ShortTokenMap::load(short_tokens_path)),
+            passkey_registrations: Mutex::new(HashMap::new()),
+            passkey_authentications: Mutex::new(HashMap::new()),
+            token_key_challenges: Mutex::new(HashMap::new()),
         })
     }
 
@@ -483,8 +641,22 @@ impl AgentCore {
     /// jti kills the token immediately, everywhere `token_user` runs.
     fn check_not_revoked(&self, claims: &Claims) -> Result<()> {
         if let Some(jti) = &claims.jti {
-            if self.tokens.lock().unwrap().is_revoked(jti) {
+            let book = self.tokens.lock().unwrap();
+            if book.is_revoked(jti) {
                 bail!("token revoked");
+            }
+            // Key-bound grants are activation records, not bearer credentials.
+            // They share their jti with activated child credentials so creation
+            // ownership and revocation behave correctly; this claim is what
+            // distinguishes a legitimately activated child from the never-
+            // handed-out grant JWT.
+            if !claims.key_activated
+                && book
+                    .records
+                    .iter()
+                    .any(|r| r.jti == *jti && r.public_key.is_some())
+            {
+                bail!("key-bound token requires challenge activation");
             }
         }
         Ok(())
@@ -989,6 +1161,602 @@ impl AgentCore {
     }
 
     // ------------------------------------------------------------------
+    // Passkeys and key-bound token activation
+    // ------------------------------------------------------------------
+
+    /// Build the WebAuthn relying-party verifier from the current config.
+    /// Rebuilding per ceremony keeps config hot-reload semantics and is
+    /// cheap compared with the authenticator interaction.
+    fn webauthn(&self, cfg: &AppConfig) -> Result<Webauthn> {
+        let wc = &cfg.security.webauthn;
+        let origin_strings = if wc.origins.is_empty() {
+            // Development default. When only rp_id is configured, assume the
+            // production HTTPS origin of the same host; exact alternate
+            // origins can always be listed explicitly.
+            vec![wc
+                .rp_id
+                .as_deref()
+                .map(|rp| format!("https://{rp}"))
+                .unwrap_or_else(|| "http://localhost:8080".to_string())]
+        } else {
+            wc.origins.clone()
+        };
+        let mut origins = Vec::new();
+        for o in &origin_strings {
+            origins.push(Url::parse(o).with_context(|| format!("invalid webauthn origin '{o}'"))?);
+        }
+        let first = origins
+            .first()
+            .ok_or_else(|| anyhow!("webauthn has no origin"))?;
+        let rp_id = wc
+            .rp_id
+            .clone()
+            .or_else(|| first.host_str().map(str::to_string))
+            .ok_or_else(|| anyhow!("webauthn rp_id could not be derived"))?;
+        let rp_name = wc.rp_name.clone().unwrap_or_else(|| "DDM".to_string());
+        let mut builder = WebauthnBuilder::new(&rp_id, first)
+            .map_err(|e| anyhow!("invalid webauthn rp configuration: {e}"))?
+            .rp_name(&rp_name)
+            .allow_subdomains(wc.allow_subdomains)
+            .allow_any_port(wc.allow_any_port);
+        for extra in origins.iter().skip(1) {
+            builder = builder.append_allowed_origin(extra);
+        }
+        builder
+            .build()
+            .map_err(|e| anyhow!("invalid webauthn configuration: {e}"))
+    }
+
+    fn passkey_user_uuid(name: &str) -> uuid::Uuid {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!("ddm-user:{name}").as_bytes(),
+        )
+    }
+
+    fn prune_passkey_states(&self) {
+        let now = std::time::Instant::now();
+        self.passkey_registrations
+            .lock()
+            .unwrap()
+            .retain(|_, p| now.duration_since(p.created) < PASSKEY_CEREMONY_TTL);
+        self.passkey_authentications
+            .lock()
+            .unwrap()
+            .retain(|_, p| now.duration_since(p.created) < PASSKEY_CEREMONY_TTL);
+    }
+
+    fn passkey_views(user: &User) -> Vec<serde_json::Value> {
+        user.passkeys
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "created_at": p.created_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn do_passkey_register_start(
+        &self,
+        token: &str,
+        label: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let (claims, user) = self.token_user(token)?;
+        if claims.scope.is_some() {
+            bail!("scoped tokens cannot register passkeys");
+        }
+        self.justify(&claims, "passkey_register_start", &claims.sub);
+        self.prune_passkey_states();
+        let cfg = self.cfg.get().await;
+        let wa = self.webauthn(&cfg)?;
+        let exclude = if user.passkeys.is_empty() {
+            None
+        } else {
+            Some(
+                user.passkeys
+                    .iter()
+                    .map(|p| p.credential.cred_id().clone())
+                    .collect(),
+            )
+        };
+        let (options, state) = wa
+            .start_passkey_registration(
+                Self::passkey_user_uuid(&user.name),
+                &user.name,
+                &user.name,
+                exclude,
+            )
+            .map_err(|e| anyhow!("cannot start passkey registration: {e}"))?;
+        let ceremony_id = uuid::Uuid::new_v4().to_string();
+        let label = label
+            .map(|n| n.trim().chars().take(80).collect::<String>())
+            .filter(|n| !n.is_empty());
+        {
+            let mut pending = self.passkey_registrations.lock().unwrap();
+            if pending.len() >= MAX_PENDING_PASSKEY_CEREMONIES
+                || pending.values().filter(|p| p.user == user.name).count()
+                    >= MAX_PENDING_PASSKEY_CEREMONIES_PER_USER
+            {
+                bail!("too many pending passkey ceremonies, try again later");
+            }
+            pending.insert(
+                ceremony_id.clone(),
+                PendingPasskeyRegistration {
+                    user: user.name.clone(),
+                    label,
+                    state,
+                    created: std::time::Instant::now(),
+                },
+            );
+        }
+        Ok(serde_json::json!({
+            "ceremony_id": ceremony_id,
+            "options": options,
+        }))
+    }
+
+    async fn do_passkey_register_finish(
+        &self,
+        token: &str,
+        ceremony_id: &str,
+        credential_json: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let (claims, user) = self.token_user(token)?;
+        if claims.scope.is_some() {
+            bail!("scoped tokens cannot register passkeys");
+        }
+        self.prune_passkey_states();
+        let pending = self
+            .passkey_registrations
+            .lock()
+            .unwrap()
+            .remove(ceremony_id)
+            .ok_or_else(|| anyhow!("unknown or expired passkey registration"))?;
+        if pending.user != user.name {
+            bail!("passkey registration belongs to another user");
+        }
+        let credential: RegisterPublicKeyCredential = serde_json::from_value(credential_json)
+            .context("invalid passkey registration response")?;
+        let cfg = self.cfg.get().await;
+        let wa = self.webauthn(&cfg)?;
+        let passkey = wa
+            .finish_passkey_registration(&credential, &pending.state)
+            .map_err(|e| anyhow!("passkey registration failed: {e}"))?;
+        let id = users::passkey_id(passkey.cred_id());
+        let mut file = self.users_file()?;
+        // Credential ids are global identifiers: never let one key become
+        // attached to two accounts, even if the browser/authenticator is
+        // coerced into re-registering it.
+        if file
+            .users
+            .iter()
+            .any(|u| u.passkeys.iter().any(|p| p.id == id))
+        {
+            bail!("passkey is already registered");
+        }
+        let u = file
+            .users
+            .iter_mut()
+            .find(|u| u.name == user.name)
+            .ok_or_else(|| anyhow!("unknown user"))?;
+        u.passkeys.push(users::PasskeyEntry {
+            id: id.clone(),
+            name: pending.label.clone(),
+            created_at: chrono::Utc::now().timestamp(),
+            credential: passkey,
+        });
+        self.write_users(&file)?;
+        self.justify(&claims, "passkey_register_finish", &id);
+        let fresh = file
+            .users
+            .iter()
+            .find(|u| u.name == user.name)
+            .ok_or_else(|| anyhow!("unknown user"))?;
+        Ok(serde_json::json!({"passkeys": Self::passkey_views(fresh)}))
+    }
+
+    async fn do_passkeys_list(&self, token: &str) -> Result<serde_json::Value> {
+        let (claims, user) = self.token_user(token)?;
+        if claims.scope.is_some() {
+            bail!("scoped tokens cannot list passkeys");
+        }
+        Ok(serde_json::json!({"passkeys": Self::passkey_views(&user)}))
+    }
+
+    async fn do_passkey_delete(
+        &self,
+        token: &str,
+        credential_id: &str,
+    ) -> Result<serde_json::Value> {
+        let (claims, user) = self.token_user(token)?;
+        if claims.scope.is_some() {
+            bail!("scoped tokens cannot delete passkeys");
+        }
+        let mut file = self.users_file()?;
+        let u = file
+            .users
+            .iter_mut()
+            .find(|u| u.name == user.name)
+            .ok_or_else(|| anyhow!("unknown user"))?;
+        let before = u.passkeys.len();
+        u.passkeys.retain(|p| p.id != credential_id);
+        if u.passkeys.len() == before {
+            bail!("passkey not found");
+        }
+        self.write_users(&file)?;
+        self.justify(&claims, "passkey_delete", credential_id);
+        let fresh = file
+            .users
+            .iter()
+            .find(|u| u.name == user.name)
+            .ok_or_else(|| anyhow!("unknown user"))?;
+        Ok(serde_json::json!({"passkeys": Self::passkey_views(fresh)}))
+    }
+
+    async fn do_passkey_login_start(
+        &self,
+        name: &str,
+        ip: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let ip_key = ip.map(|i| format!("ip:{i}"));
+        let locked = self.throttle.is_locked(name)
+            || ip_key
+                .as_deref()
+                .map(|k| self.throttle.is_locked(k))
+                .unwrap_or(false);
+        if locked {
+            bail!("too many failed attempts, try again later");
+        }
+        self.prune_passkey_states();
+        let file = self.users_file()?;
+        let user = file
+            .users
+            .iter()
+            .find(|u| u.name == name)
+            .ok_or_else(|| anyhow!("passkey login unavailable"))?;
+        if user.passkeys.is_empty() {
+            bail!("passkey login unavailable");
+        }
+        let creds: Vec<_> = user.passkeys.iter().map(|p| p.credential.clone()).collect();
+        let cfg = self.cfg.get().await;
+        let wa = self.webauthn(&cfg)?;
+        let (options, state) = wa
+            .start_passkey_authentication(&creds)
+            .map_err(|e| anyhow!("cannot start passkey login: {e}"))?;
+        let ceremony_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut pending = self.passkey_authentications.lock().unwrap();
+            let per_ip = ip
+                .map(|caller| {
+                    pending
+                        .values()
+                        .filter(|p| p.ip.as_deref() == Some(caller))
+                        .count()
+                })
+                .unwrap_or(0);
+            if pending.len() >= MAX_PENDING_PASSKEY_CEREMONIES
+                || pending.values().filter(|p| p.user == user.name).count()
+                    >= MAX_PENDING_PASSKEY_CEREMONIES_PER_USER
+                || per_ip >= MAX_PENDING_PASSKEY_CEREMONIES_PER_IP
+            {
+                bail!("too many pending passkey ceremonies, try again later");
+            }
+            pending.insert(
+                ceremony_id.clone(),
+                PendingPasskeyAuthentication {
+                    user: user.name.clone(),
+                    ip: ip.map(str::to_string),
+                    state,
+                    created: std::time::Instant::now(),
+                },
+            );
+        }
+        Ok(serde_json::json!({
+            "ceremony_id": ceremony_id,
+            "options": options,
+        }))
+    }
+
+    async fn do_passkey_login_finish(
+        &self,
+        ceremony_id: &str,
+        credential_json: serde_json::Value,
+        ip: Option<&str>,
+        ua: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        self.prune_passkey_states();
+        let pending = self
+            .passkey_authentications
+            .lock()
+            .unwrap()
+            .remove(ceremony_id)
+            .ok_or_else(|| anyhow!("unknown or expired passkey login"))?;
+        let credential: PublicKeyCredential = serde_json::from_value(credential_json)
+            .context("invalid passkey authentication response")?;
+        let cfg = self.cfg.get().await;
+        let wa = self.webauthn(&cfg)?;
+        let result = match wa.finish_passkey_authentication(&credential, &pending.state) {
+            Ok(r) => r,
+            Err(e) => {
+                self.throttle.record_failure(&pending.user);
+                if let Some(i) = ip {
+                    self.throttle.record_failure(&format!("ip:{i}"));
+                }
+                bail!("passkey authentication failed: {e}");
+            }
+        };
+        let cred_id = users::passkey_id(result.cred_id());
+        let mut file = self.users_file()?;
+        let u = file
+            .users
+            .iter_mut()
+            .find(|u| u.name == pending.user)
+            .ok_or_else(|| anyhow!("unknown user"))?;
+        let entry = u
+            .passkeys
+            .iter_mut()
+            .find(|p| p.id == cred_id)
+            .ok_or_else(|| anyhow!("passkey is not registered"))?;
+        entry.credential.update_credential(&result);
+        let user = u.clone();
+        self.write_users(&file)?;
+        self.throttle.record_success(&pending.user);
+        self.issue_session(&user, ua, "passkey_login").await
+    }
+
+    /// Issue and register a normal browser/API session for an already
+    /// authenticated user. Shared by password and passkey login.
+    async fn issue_session(
+        &self,
+        user: &User,
+        ua: Option<&str>,
+        verb: &str,
+    ) -> Result<serde_json::Value> {
+        let cfg = self.cfg.get().await;
+        let ttl = cfg.server.token_ttl_minutes.max(1) * 60;
+        let jti = uuid::Uuid::new_v4().to_string();
+        let token = self.jwt.issue_claims(
+            &user.name,
+            user.roles.clone(),
+            ttl,
+            None,
+            user.token_version,
+            Some(jti.clone()),
+            false,
+        )?;
+        let claims = self.jwt.verify(&token).unwrap();
+        {
+            let mut book = self.tokens.lock().unwrap();
+            let now = chrono::Utc::now();
+            book.prune(now);
+            book.records.push(TokenRecord {
+                jti,
+                user: user.name.clone(),
+                iat: chrono::DateTime::from_timestamp(claims.iat, 0).unwrap_or(now),
+                exp: chrono::DateTime::from_timestamp(claims.exp, 0).unwrap_or(now),
+                services: None,
+                actions: None,
+                ops: None,
+                service_creates: None,
+                manage_created: false,
+                create_domain: None,
+                browser_login_denied: false,
+                read_other_service_files: false,
+                revoked: false,
+                kind: "session".into(),
+                name: None,
+                roles: vec![],
+                sv: 0,
+                public_key: None,
+                revoked_at: None,
+                ua: ua.map(|s| s.chars().take(160).collect()),
+            });
+            if let Err(e) = book.save() {
+                tracing::error!("token registry write failed: {e}");
+            }
+        }
+        self.justify(&claims, verb, &user.name);
+        let mut user = user.clone();
+        // Never let the hash cross into the unprivileged process.
+        user.password_hash.clear();
+        Ok(serde_json::to_value(AuthResult {
+            user,
+            token,
+            expires_at: claims.exp,
+        })?)
+    }
+
+    /// Store a short opaque alias for a JWT and return the alias.
+    fn insert_short_token(&self, jwt: &str, exp: i64) -> String {
+        let mut book = self.short_tokens.lock().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        book.map.retain(|_, s| s.exp > now);
+        let out = loop {
+            let s = random_urlsafe(15);
+            if !book.map.contains_key(&s) {
+                book.map.insert(
+                    s.clone(),
+                    ShortToken {
+                        jwt: jwt.to_string(),
+                        exp,
+                    },
+                );
+                break s;
+            }
+        };
+        if let Err(e) = book.save() {
+            tracing::error!("short-token map write failed: {e}");
+        }
+        out
+    }
+
+    fn key_bound_scope(rec: &TokenRecord) -> Option<TokenScope> {
+        let browser_login = rec.browser_login_denied.then_some(false);
+        match (
+            &rec.services,
+            &rec.actions,
+            &rec.ops,
+            rec.service_creates,
+            rec.manage_created,
+            &rec.create_domain,
+            browser_login,
+            rec.read_other_service_files,
+        ) {
+            (None, None, None, None, false, None, None, false) => None,
+            _ => Some(TokenScope {
+                services: rec.services.clone(),
+                actions: rec.actions.clone(),
+                ops: rec.ops.clone(),
+                service_creates: rec.service_creates,
+                manage_created: rec.manage_created,
+                create_domain: rec.create_domain.clone(),
+                browser_login,
+                read_other_service_files: rec.read_other_service_files,
+            }),
+        }
+    }
+
+    fn key_bound_record(&self, token_id: &str) -> Result<TokenRecord> {
+        let book = self.tokens.lock().unwrap();
+        let rec = book
+            .records
+            .iter()
+            .find(|r| r.jti == token_id && r.public_key.is_some())
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown key-bound token"))?;
+        if rec.revoked {
+            bail!("token revoked");
+        }
+        if rec.exp <= chrono::Utc::now() {
+            bail!("token expired");
+        }
+        Ok(rec)
+    }
+
+    fn validate_key_bound_user(&self, rec: &TokenRecord) -> Result<User> {
+        let file = self.users_file()?;
+        let user = file
+            .users
+            .iter()
+            .find(|u| u.name == rec.user)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown user"))?;
+        if user.token_version != rec.sv {
+            bail!("token revoked (password changed)");
+        }
+        Ok(user)
+    }
+
+    async fn do_token_key_challenge(&self, token_id: &str) -> Result<serde_json::Value> {
+        let rec = self.key_bound_record(token_id)?;
+        self.validate_key_bound_user(&rec)?;
+        let mut challenge = vec![0u8; 32];
+        use rand::RngCore;
+        rand::thread_rng().fill_bytes(&mut challenge);
+        let challenge_id = uuid::Uuid::new_v4().to_string();
+        {
+            let now = std::time::Instant::now();
+            let mut map = self.token_key_challenges.lock().unwrap();
+            map.retain(|_, c| now.duration_since(c.created) < TOKEN_KEY_CHALLENGE_TTL);
+            if map.len() >= MAX_PENDING_TOKEN_KEY_CHALLENGES
+                || map.values().filter(|c| c.token_id == token_id).count()
+                    >= MAX_PENDING_CHALLENGES_PER_TOKEN
+            {
+                bail!("too many pending token key challenges, try again later");
+            }
+            map.insert(
+                challenge_id.clone(),
+                PendingTokenKeyChallenge {
+                    token_id: token_id.to_string(),
+                    challenge: challenge.clone(),
+                    created: now,
+                },
+            );
+        }
+        Ok(serde_json::json!({
+            "challenge_id": challenge_id,
+            "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge),
+            "expires_in": TOKEN_KEY_CHALLENGE_TTL.as_secs(),
+        }))
+    }
+
+    async fn do_token_key_login(
+        &self,
+        challenge_id: &str,
+        signature_b64: &str,
+    ) -> Result<serde_json::Value> {
+        let pending = {
+            let now = std::time::Instant::now();
+            let mut map = self.token_key_challenges.lock().unwrap();
+            map.retain(|_, c| now.duration_since(c.created) < TOKEN_KEY_CHALLENGE_TTL);
+            map.remove(challenge_id)
+        }
+        .ok_or_else(|| anyhow!("unknown or expired challenge"))?;
+        let rec = self.key_bound_record(&pending.token_id)?;
+        let public_key = rec
+            .public_key
+            .as_deref()
+            .ok_or_else(|| anyhow!("unknown key-bound token"))?;
+        if !verify_ed25519_signature(
+            public_key,
+            &token_key_signing_message(&pending.challenge),
+            signature_b64,
+        )? {
+            bail!("invalid token key signature");
+        }
+        let fresh = self.validate_key_bound_user(&rec)?;
+        let now_ts = chrono::Utc::now().timestamp();
+        let remaining = rec.exp.timestamp() - now_ts;
+        if remaining <= 0 {
+            bail!("token expired");
+        }
+        // The key-bound grant itself is never bearer-usable. Redeeming a
+        // signature mints a short-lived bearer credential carrying exactly the
+        // grant's scope.
+        let ttl = remaining.min(TOKEN_KEY_SESSION_TTL_SECS);
+        let scope = Self::key_bound_scope(&rec);
+        // A later demotion must narrow the snapshot: never resurrect a role
+        // the user no longer has, even if the grant was minted earlier.
+        // `User::has_role` matters here: admins implicitly hold operator
+        // (and the other roles), and service-scoped grants deliberately
+        // replace their admin role with operator at mint time. Exact-string
+        // filtering would drop that operator role on activation.
+        let roles: Vec<String> = rec
+            .roles
+            .iter()
+            .filter(|r| fresh.has_role(r))
+            .cloned()
+            .collect();
+        // Crucially, the activated credential carries the grant's original
+        // jti. Creation caps and `manage_created` ownership are attributed by
+        // token jti; minting a fresh jti on every activation would let a key
+        // holder reset its creation count and lose access to services it had
+        // just created. It also makes revocation of the key-bound grant apply
+        // immediately to every activated credential.
+        let jwt = self.jwt.issue_claims(
+            &rec.user,
+            roles.clone(),
+            ttl,
+            scope.clone(),
+            fresh.token_version,
+            Some(rec.jti.clone()),
+            true,
+        )?;
+        let claims = self.jwt.verify(&jwt).unwrap();
+        let short = self.insert_short_token(&jwt, claims.exp);
+        self.justify(&claims, "token_key_login", &rec.jti);
+        Ok(serde_json::json!({
+            "token": short,
+            "name": rec.user,
+            "roles": roles,
+            "expires_at": claims.exp,
+        }))
+    }
+
+    // ------------------------------------------------------------------
     // Crypto ops — the trust root.
     // ------------------------------------------------------------------
 
@@ -1003,6 +1771,41 @@ impl AgentCore {
                 self.do_authenticate(&name, &password, ip.as_deref(), ua.as_deref())
                     .await
             }
+            CryptoOp::PasskeyRegisterStart { token, name } => {
+                self.do_passkey_register_start(&token, name).await
+            }
+            CryptoOp::PasskeyRegisterFinish {
+                token,
+                ceremony_id,
+                credential,
+            } => {
+                self.do_passkey_register_finish(&token, &ceremony_id, credential)
+                    .await
+            }
+            CryptoOp::PasskeysList { token } => self.do_passkeys_list(&token).await,
+            CryptoOp::PasskeyDelete {
+                token,
+                credential_id,
+            } => self.do_passkey_delete(&token, &credential_id).await,
+            CryptoOp::PasskeyLoginStart { name, ip } => {
+                self.do_passkey_login_start(&name, ip.as_deref()).await
+            }
+            CryptoOp::PasskeyLoginFinish {
+                ceremony_id,
+                credential,
+                ip,
+                ua,
+            } => {
+                self.do_passkey_login_finish(&ceremony_id, credential, ip.as_deref(), ua.as_deref())
+                    .await
+            }
+            CryptoOp::TokenKeyChallenge { token_id } => {
+                self.do_token_key_challenge(&token_id).await
+            }
+            CryptoOp::TokenKeyLogin {
+                challenge_id,
+                signature,
+            } => self.do_token_key_login(&challenge_id, &signature).await,
             CryptoOp::Verify { token } => {
                 let claims = self
                     .verify_any(&token)
@@ -1042,6 +1845,7 @@ impl AgentCore {
                 browser_login,
                 read_other_service_files,
                 name,
+                public_key,
             } => {
                 self.do_mint(
                     &token,
@@ -1055,6 +1859,7 @@ impl AgentCore {
                     browser_login,
                     read_other_service_files,
                     name,
+                    public_key,
                 )
                 .await
             }
@@ -1220,6 +2025,7 @@ impl AgentCore {
                     compose_policy: None,
                     token_version: 0,
                     restrictions: Default::default(),
+                    passkeys: vec![],
                 });
                 self.write_users(&file)?;
                 self.justify_internal("setup", "user_create", &name);
@@ -1267,57 +2073,8 @@ impl AgentCore {
             bail!("invalid credentials");
         }
         self.throttle.record_success(name);
-        let mut user = user.unwrap().clone();
-        let cfg = self.cfg.get().await;
-        let ttl = cfg.server.token_ttl_minutes.max(1) * 60;
-        let jti = uuid::Uuid::new_v4().to_string();
-        let token = self.jwt.issue_claims(
-            &user.name,
-            user.roles.clone(),
-            ttl,
-            None,
-            user.token_version,
-            Some(jti.clone()),
-        )?;
-        let claims = self.jwt.verify(&token).unwrap();
-        // Register the session so it appears in the token list and can be
-        // revoked individually (sign-out) — revocation is enforced in
-        // token_user on every subsequent request.
-        {
-            let mut book = self.tokens.lock().unwrap();
-            let now = chrono::Utc::now();
-            book.prune(now);
-            book.records.push(TokenRecord {
-                jti,
-                user: user.name.clone(),
-                iat: chrono::DateTime::from_timestamp(claims.iat, 0).unwrap_or(now),
-                exp: chrono::DateTime::from_timestamp(claims.exp, 0).unwrap_or(now),
-                services: None,
-                actions: None,
-                ops: None,
-                service_creates: None,
-                manage_created: false,
-                create_domain: None,
-                browser_login_denied: false,
-                read_other_service_files: false,
-                revoked: false,
-                kind: "session".into(),
-                name: None,
-                revoked_at: None,
-                ua: ua.map(|s| s.chars().take(160).collect()),
-            });
-            if let Err(e) = book.save() {
-                tracing::error!("token registry write failed: {e}");
-            }
-        }
-        self.justify(&claims, "authenticate", name);
-        // Never let the hash cross into the unprivileged process.
-        user.password_hash.clear();
-        Ok(serde_json::to_value(AuthResult {
-            user,
-            token,
-            expires_at: claims.exp,
-        })?)
+        let user = user.unwrap().clone();
+        self.issue_session(&user, ua, "authenticate").await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1334,6 +2091,7 @@ impl AgentCore {
         browser_login: Option<bool>,
         read_other_service_files: bool,
         name: Option<String>,
+        public_key: Option<String>,
     ) -> Result<serde_json::Value> {
         let parent_claims = self
             .verify_any(parent)
@@ -1463,46 +2221,31 @@ impl AgentCore {
         }
         // A revoked parent must not mint children.
         self.check_not_revoked(&parent_claims)?;
+        let key_normalized = match public_key.as_deref() {
+            Some(k) => Some(parse_ssh_ed25519_public_key(k)?.1),
+            None => None,
+        };
+        let key_auth = key_normalized.is_some();
         let jti = uuid::Uuid::new_v4().to_string();
         let token = self.jwt.issue_claims(
             &parent_claims.sub,
-            roles,
+            roles.clone(),
             ttl,
             scope.clone(),
             fresh.token_version,
             Some(jti.clone()),
+            false,
         )?;
         let claims = self.jwt.verify(&token).unwrap();
         // Hand out a short opaque token instead of the JWT itself — agents
-        // mix up long strings. The mapping lives in short-tokens.json so
-        // it survives restarts; revocation/expiry still ride on the JWT.
-        let short = {
-            use rand::Rng;
-            const ALPHABET: &[u8] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let mut rng = rand::thread_rng();
-            let mut book = self.short_tokens.lock().unwrap();
-            let now = chrono::Utc::now().timestamp();
-            book.map.retain(|_, s| s.exp > now);
-            loop {
-                let s: String = (0..15)
-                    .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
-                    .collect();
-                if !book.map.contains_key(&s) {
-                    book.map.insert(
-                        s.clone(),
-                        ShortToken {
-                            jwt: token.clone(),
-                            exp: claims.exp,
-                        },
-                    );
-                    break s;
-                }
-            }
+        // mix up long strings. Key-bound grants deliberately do not hand out
+        // any bearer alias: only a fresh Ed25519 challenge signature can
+        // derive a short-lived API credential from the registered grant.
+        let short = if key_auth {
+            String::new()
+        } else {
+            self.insert_short_token(&token, claims.exp)
         };
-        if let Err(e) = self.short_tokens.lock().unwrap().save() {
-            tracing::error!("short-token map write failed: {e}");
-        }
         // Register the minted token so it can be listed and revoked.
         {
             let mut book = self.tokens.lock().unwrap();
@@ -1525,10 +2268,13 @@ impl AgentCore {
                     .map(|s| s.read_other_service_files)
                     .unwrap_or(false),
                 revoked: false,
-                kind: "token".into(),
+                kind: if key_auth { "key-token" } else { "token" }.into(),
                 name: name
                     .map(|n| n.trim().chars().take(80).collect::<String>())
                     .filter(|n| !n.is_empty()),
+                roles: if key_auth { roles.clone() } else { vec![] },
+                sv: if key_auth { fresh.token_version } else { 0 },
+                public_key: key_normalized.clone(),
                 revoked_at: None,
                 ua: None,
             });
@@ -1537,7 +2283,13 @@ impl AgentCore {
             }
         }
         self.justify(&claims, "mint", &parent_claims.sub);
-        Ok(serde_json::json!({ "token": short, "expires_at": claims.exp, "jti": jti }))
+        Ok(serde_json::json!({
+            "token": short,
+            "expires_at": claims.exp,
+            "jti": jti,
+            "token_id": jti.clone(),
+            "public_key_auth": key_auth,
+        }))
     }
 
     /// Exchange a presented credential (short token or JWT) for a browser
@@ -1634,6 +2386,7 @@ impl AgentCore {
                     compose_policy,
                     token_version: 0,
                     restrictions: restrictions.unwrap_or_default(),
+                    passkeys: vec![],
                 });
                 let mut u = file.users.iter().find(|u| u.name == name).unwrap().clone();
                 self.write_users(&file)?;

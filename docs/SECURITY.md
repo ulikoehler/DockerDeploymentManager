@@ -219,6 +219,18 @@ the login that produced it.
    actions and unit writes work on the allowed services — `admin`
    itself is still stripped, and an explicit `actions` list can
    narrow the role set further.
+   Tokens may also be **public-key bound** by passing an OpenSSH
+   `ssh-ed25519` `public_key` at mint time. In that mode DDM stores only the
+   public key and returns no reusable symmetric bearer secret. Possession of
+   the token id alone is insufficient: activation requires signing a random,
+   single-use, 120-second challenge with the matching private key. The signed
+   message is domain-separated (`b"ddm/token-key-login/v1\0" + challenge`)
+   so a malicious or compromised service cannot repurpose it as a raw Ed25519
+   signature over attacker-chosen bytes. A valid signature mints a child
+   credential capped at one hour (and at the original
+   grant expiry), carrying exactly the stored scope intersected with the
+   user's fresh roles. Revoking the grant immediately invalidates credentials
+   activated from it; rotating the user's password prevents future activations.
 7. **Destructive ops** — backup `restore` requires `admin` or
    `unrestricted`; `target_dir` must be absolute without `..`.
 8. **Privileged files are not editable through the file API** —
@@ -306,7 +318,18 @@ security:
   agent_peer_uid: 1001                # optional SO_PEERCRED restriction (uid of ddm-server)
   pepper_file: /etc/ddm/pepper        # root:ddm-agent 0440
   allow_local_git_clone: false        # default off: file:// / local clone URLs run as root in the agent
+  webauthn:                           # required for passkeys outside localhost development
+    rp_id: ddm.example.com            # stable host name credentials are bound to
+    rp_name: DDM
+    origins: ["https://ddm.example.com"]
 ```
+
+Passkeys (WebAuthn) are user-account login credentials. Registration and
+ceremony verification happen inside the privileged agent; users.yaml stores
+only public credential material. Passkeys are phishing-resistant because the
+browser binds them to `security.webauthn.rp_id`/origin — configure those
+values before enrolling production keys. Password login remains available as
+a fallback unless operational policy forbids it out-of-band.
 
 - `ddm-server agent` runs as root (or a uid with docker + systemd +
   host-exec capabilities) and owns: the JWT secret (`jwt_secret_env` is

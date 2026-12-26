@@ -2,7 +2,10 @@ import { LitElement, html, css } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import {
   apiIssueToken, apiMe, apiServices, apiTokens, apiRevokeToken, getToken, ServiceSummary,
+  apiPasskeys, apiPasskeyRegisterStart, apiPasskeyRegisterFinish, apiPasskeyDelete,
 } from '../api';
+import { createPasskeyCredential, passkeySupported } from '../passkeys';
+import { ddmConfirm } from '../dialog';
 import { sharedStyles } from '../styles';
 
 const OPS: { id: string; label: string }[] = [
@@ -59,10 +62,20 @@ export class DdmToken extends LitElement {
   @state() private browserLogin = true;
   @state() private readOtherFiles = false;
   @state() private tokenName = '';
+  @state() private usePublicKey = false;
+  @state() private publicKey = '';
+  @state() private passkeys: any[] = [];
+  @state() private passkeyName = '';
+  @state() private passkeyBusy = false;
   @state() private selServices = new Set<string>();
   @state() private selActions = new Set<string>();
   @state() private selOps = new Set<string>();
-  @state() private issued: { token: string; expires_at: number } | null = null;
+  @state() private issued: {
+    token: string;
+    expires_at: number;
+    token_id?: string;
+    public_key_auth?: boolean;
+  } | null = null;
   @state() private tokens: any[] = [];
   @state() private msg = '';
 
@@ -71,6 +84,7 @@ export class DdmToken extends LitElement {
     apiMe().then((me: any) => (this.me = me)).catch(() => {});
     apiServices().then((s) => (this.services = s)).catch(() => {});
     this.loadTokens();
+    this.loadPasskeys();
   }
 
   /** jti of the current login session, decoded client-side — used only
@@ -90,6 +104,47 @@ export class DdmToken extends LitElement {
       this.tokens = await apiTokens();
     } catch {
       this.tokens = [];
+    }
+  }
+
+  private async loadPasskeys() {
+    try {
+      this.passkeys = await apiPasskeys();
+    } catch {
+      this.passkeys = [];
+    }
+  }
+
+  private async registerPasskey() {
+    if (!passkeySupported()) {
+      this.msg = 'this browser does not support passkeys/WebAuthn';
+      return;
+    }
+    this.passkeyBusy = true;
+    this.msg = '';
+    try {
+      const label = this.passkeyName.trim();
+      const start = await apiPasskeyRegisterStart(label || undefined);
+      const credential = await createPasskeyCredential(start.options);
+      await apiPasskeyRegisterFinish(start.ceremony_id, credential);
+      this.passkeyName = '';
+      this.msg = 'passkey registered';
+      await this.loadPasskeys();
+    } catch (e: any) {
+      this.msg = e?.message ?? 'passkey registration failed';
+    } finally {
+      this.passkeyBusy = false;
+    }
+  }
+
+  private async deletePasskey(id: string) {
+    if (!(await ddmConfirm('remove this passkey? you can register it again afterwards', { danger: true }))) return;
+    try {
+      await apiPasskeyDelete(id);
+      this.msg = 'passkey removed';
+      await this.loadPasskeys();
+    } catch (e: any) {
+      this.msg = e.message;
     }
   }
 
@@ -170,6 +225,7 @@ export class DdmToken extends LitElement {
       browser_login?: boolean;
       read_other_service_files?: boolean;
       name?: string;
+      public_key?: string;
     } = { ttl_minutes: this.ttlMinutes() };
     const name = this.tokenName.trim();
     if (name) body.name = name;
@@ -192,6 +248,14 @@ export class DdmToken extends LitElement {
     if (this.readOtherFiles) body.read_other_service_files = true;
     if (this.scopeActions) body.actions = [...this.selActions];
     if (this.scopeOps) body.ops = [...this.selOps];
+    if (this.usePublicKey) {
+      const key = this.publicKey.trim();
+      if (!key) {
+        this.msg = 'paste an OpenSSH ssh-ed25519 public key first';
+        return;
+      }
+      body.public_key = key;
+    }
     try {
       this.issued = await apiIssueToken(body);
       this.loadTokens();
@@ -241,6 +305,29 @@ export class DdmToken extends LitElement {
     return `curl -H "Authorization: Bearer ${token}" \\\n  ${location.origin}/api/services`;
   }
 
+  private keyActivationExample(tokenId: string): string {
+    const base = location.origin;
+    return `# Ed25519 key-bound token activation (Python + cryptography)
+python3 - <<'PY'
+import base64, httpx
+from cryptography.hazmat.primitives.serialization import load_ssh_private_key
+
+base = "${base}"
+token_id = "${tokenId}"
+
+r = httpx.post(base + "/api/auth/token-key/challenge",
+               json={"token_id": token_id}, timeout=10).json()["data"]
+challenge = base64.urlsafe_b64decode(r["challenge"] + "==")
+key = load_ssh_private_key(open("id_ed25519", "rb").read(), password=None)
+signed = b"ddm/token-key-login/v1\\0" + challenge
+sig = base64.urlsafe_b64encode(key.sign(signed)).decode().rstrip("=")
+login = httpx.post(base + "/api/auth/token-key/login",
+                   json={"challenge_id": r["challenge_id"], "signature": sig},
+                   timeout=10).json()["data"]
+print(login["token"])
+PY`;
+  }
+
   /** Ready-to-paste instruction block for an agent prompt: where DDM
    *  lives, how to authenticate, what to do, and the token itself. */
   private agentPrompt(token: string, expiresAt: number): string {
@@ -277,6 +364,30 @@ export class DdmToken extends LitElement {
         your permissions.
       </p>
       ${this.msg ? html`<p class="muted">${this.msg}</p>` : ''}
+
+      <div class="card">
+        <h3>your passkeys</h3>
+        <p class="muted">passkeys let you sign in on the login page without a password. They are bound
+          to this host and require HTTPS (or localhost).</p>
+        ${this.passkeys.length
+          ? html`<table><thead><tr><th>name</th><th>created</th><th>credential</th><th></th></tr></thead>
+              <tbody>${this.passkeys.map((p) => html`<tr>
+                <td>${p.name || 'passkey'}</td>
+                <td class="muted">${p.created_at ? new Date(p.created_at * 1000).toLocaleString() : '—'}</td>
+                <td class="muted"><code>${String(p.id ?? '').slice(0, 18)}…</code></td>
+                <td><button class="small danger" @click=${() => this.deletePasskey(p.id)}>remove</button></td>
+              </tr>`)}</tbody></table>`
+          : html`<p class="muted">no passkeys registered yet</p>`}
+        <div class="row">
+          <input style="width:16em" maxlength="80" placeholder="passkey label (e.g. laptop)"
+            .value=${this.passkeyName}
+            @input=${(e: Event) => (this.passkeyName = (e.target as HTMLInputElement).value)}>
+          <button class="small" ?disabled=${this.passkeyBusy || !passkeySupported()} @click=${this.registerPasskey}>
+            ${this.passkeyBusy ? '…' : 'register passkey'}</button>
+          ${!passkeySupported() ? html`<span class="muted">not supported by this browser/context</span>` : ''}
+        </div>
+      </div>
+
       <div class="card">
         <div class="row">
           <label>name <input type="text" maxlength="80" style="width:14em" placeholder="optional label"
@@ -408,6 +519,22 @@ export class DdmToken extends LitElement {
         </fieldset>
 
         <fieldset>
+          <legend>token authentication</legend>
+          <label><input type="checkbox" .checked=${this.usePublicKey}
+            @change=${(e: Event) => (this.usePublicKey = (e.target as HTMLInputElement).checked)}>
+            bind to an Ed25519 public key instead of issuing a bearer secret</label>
+          ${this.usePublicKey
+            ? html`<textarea style="width:100%;min-height:4em" placeholder="ssh-ed25519 AAAA… comment"
+                .value=${this.publicKey}
+                @input=${(e: Event) => (this.publicKey = (e.target as HTMLTextAreaElement).value)}></textarea>
+              <p class="muted">the response contains only a token id — no reusable bearer token. The client
+                requests a one-time challenge, signs it (with DDM's domain-separation prefix) using the matching private key, and receives a
+                short-lived (max 1h) bearer credential. Only OpenSSH <code>ssh-ed25519</code> keys are accepted.</p>`
+            : html`<p class="muted">default: a symmetric bearer token is generated once and can be used
+                directly as <code>Authorization: Bearer …</code>.</p>`}
+        </fieldset>
+
+        <fieldset>
           <legend>browser login</legend>
           <label><input type="checkbox" .checked=${this.browserLogin}
             @change=${(e: Event) => (this.browserLogin = (e.target as HTMLInputElement).checked)}>
@@ -433,25 +560,39 @@ export class DdmToken extends LitElement {
       </div>
 
       ${this.issued
-        ? html`<div class="card">
-            <h3>token <span class="muted">expires ${new Date(this.issued.expires_at * 1000).toLocaleString()}</span></h3>
-            <textarea class="token-out" readonly rows="3">${this.issued.token}</textarea>
-            <div class="toolbar">
-              <button class="small" @click=${() => this.copy(this.issued!.token)}>copy token</button>
-              <button class="small secondary" @click=${() => this.copy(this.clientConfig(this.issued!.token))}>
-                copy MCP client config</button>
-              <button class="small secondary" @click=${() => this.copy(this.restExample(this.issued!.token))}>
-                copy REST example</button>
-              <button class="small secondary" @click=${() => this.copy(this.agentPrompt(this.issued!.token, this.issued!.expires_at))}>
-                copy agent prompt</button>
-            </div>
-            <p class="muted">agent prompt — paste into your agent's instructions:</p>
-            <pre>${this.agentPrompt(this.issued.token, this.issued.expires_at)}</pre>
-            <p class="muted">REST API usage:</p>
-            <pre>${this.restExample(this.issued.token)}</pre>
-            <p class="muted">MCP client configuration:</p>
-            <pre>${this.clientConfig(this.issued.token)}</pre>
-          </div>`
+        ? this.issued.public_key_auth
+          ? html`<div class="card">
+              <h3>key-bound token <span class="muted">expires ${new Date(this.issued.expires_at * 1000).toLocaleString()}</span></h3>
+              <p class="ok-text">no bearer secret was generated.</p>
+              <p class="muted">activation token id:</p>
+              <textarea class="token-out" readonly rows="2">${this.issued.token_id ?? ''}</textarea>
+              <div class="toolbar">
+                <button class="small" @click=${() => this.copy(this.issued!.token_id ?? '')}>copy token id</button>
+                <button class="small secondary" @click=${() => this.copy(this.keyActivationExample(this.issued!.token_id ?? ''))}>
+                  copy activation example</button>
+              </div>
+              <p class="muted">to use it, request a challenge and sign the decoded challenge bytes with the matching Ed25519 private key:</p>
+              <pre>${this.keyActivationExample(this.issued.token_id ?? '')}</pre>
+            </div>`
+          : html`<div class="card">
+              <h3>token <span class="muted">expires ${new Date(this.issued.expires_at * 1000).toLocaleString()}</span></h3>
+              <textarea class="token-out" readonly rows="3">${this.issued.token}</textarea>
+              <div class="toolbar">
+                <button class="small" @click=${() => this.copy(this.issued!.token)}>copy token</button>
+                <button class="small secondary" @click=${() => this.copy(this.clientConfig(this.issued!.token))}>
+                  copy MCP client config</button>
+                <button class="small secondary" @click=${() => this.copy(this.restExample(this.issued!.token))}>
+                  copy REST example</button>
+                <button class="small secondary" @click=${() => this.copy(this.agentPrompt(this.issued!.token, this.issued!.expires_at))}>
+                  copy agent prompt</button>
+              </div>
+              <p class="muted">agent prompt — paste into your agent's instructions:</p>
+              <pre>${this.agentPrompt(this.issued.token, this.issued.expires_at)}</pre>
+              <p class="muted">REST API usage:</p>
+              <pre>${this.restExample(this.issued.token)}</pre>
+              <p class="muted">MCP client configuration:</p>
+              <pre>${this.clientConfig(this.issued.token)}</pre>
+            </div>`
         : ''}
 
       <div class="card">
@@ -481,6 +622,7 @@ export class DdmToken extends LitElement {
                     t.manage_created ? '+manage-created' : '',
                     t.create_domain ? `dom: ${t.create_domain}` : '',
                     t.browser_login_denied ? 'no-browser-login' : '',
+                    t.public_key ? 'key-bound' : '',
                     t.read_other_service_files ? '+read-other-files' : '',
                   ].filter(Boolean).join(' · ') || (t.kind === 'session' ? 'login' : 'full')
                 }</td>

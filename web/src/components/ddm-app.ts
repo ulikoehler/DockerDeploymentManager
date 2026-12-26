@@ -111,6 +111,7 @@ export class DdmApp extends LitElement {
   @state() private theme: 'dark' | 'light' =
     document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
   private seenFailures = new Set<string>();
+  private loginPortal?: HTMLElement;
   private pollTimer?: number;
   private statusTimer?: number;
   private navGuardBypass = false;
@@ -181,7 +182,32 @@ export class DdmApp extends LitElement {
     window.removeEventListener('hashchange', this.onNav);
     clearInterval(this.pollTimer);
     clearInterval(this.statusTimer);
+    this.loginPortal?.remove();
     super.disconnectedCallback();
+  }
+
+  // Password managers scan the document, not shadow trees. Since ddm-app's
+  // normal UI lives in a shadow root, the login component is projected into
+  // document.body while unauthenticated; inside it renders in light DOM too,
+  // so username/password inputs are ordinary document inputs.
+  private syncLoginPortal() {
+    if (this.authed) {
+      // Remove the form entirely so no password value remains sitting in a
+      // hidden document input for the lifetime of the authenticated SPA.
+      this.loginPortal?.remove();
+      this.loginPortal = undefined;
+      return;
+    }
+    if (!this.loginPortal || !this.loginPortal.isConnected) {
+      const el = document.createElement('ddm-login') as HTMLElement;
+      el.addEventListener('login', (e) => this.onLogin(e as CustomEvent));
+      document.body.appendChild(el);
+      this.loginPortal = el;
+    }
+  }
+
+  updated() {
+    this.syncLoginPortal();
   }
 
   // Surface the most recent failed execution so async actions (backup,
@@ -249,7 +275,7 @@ export class DdmApp extends LitElement {
 
   render() {
     if (!this.authed) {
-      return html`<ddm-login @login=${this.onLogin}></ddm-login>`;
+      return html``;
     }
     return html`
       <header>

@@ -14,6 +14,10 @@ use tracing::warn;
 // JWT
 // ---------------------------------------------------------------------------
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String, // user name
@@ -31,10 +35,15 @@ pub struct Claims {
     /// so old tokens die. Missing (=0) matches users never rotated.
     #[serde(default)]
     pub sv: u64,
-    /// Unique id for minted (agent) tokens — enables per-token revocation
-    /// via the token registry. Session tokens have none.
+    /// Unique id for minted tokens and registered browser/API sessions —
+    /// enables per-token revocation via the token registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
+    /// True only for short-lived credentials derived from a public-key-bound
+    /// grant by a successful challenge signature. The grant JWT itself is
+    /// never bearer-usable, even if it is accidentally disclosed internally.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key_activated: bool,
 }
 
 /// Restrictions embedded in a token. When present, the authenticated user is
@@ -277,6 +286,7 @@ impl JwtKeys {
             scope,
             sv: user.token_version,
             jti: None,
+            key_activated: false,
         };
         encode(
             &Header::default(),
@@ -298,6 +308,7 @@ impl JwtKeys {
         scope: Option<TokenScope>,
         sv: u64,
         jti: Option<String>,
+        key_activated: bool,
     ) -> Result<String, jsonwebtoken::errors::Error> {
         let now = chrono::Utc::now().timestamp();
         let claims = Claims {
@@ -309,6 +320,7 @@ impl JwtKeys {
             scope,
             sv,
             jti,
+            key_activated,
         };
         encode(
             &Header::default(),
@@ -602,6 +614,7 @@ mod security_tests {
             compose_policy: None,
             token_version: 0,
             restrictions: crate::users::UserRestrictions::default(),
+            passkeys: vec![],
         }
     }
 

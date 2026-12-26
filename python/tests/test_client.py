@@ -1,6 +1,7 @@
 """Unit tests for ddm_client using httpx.MockTransport."""
 
 import json
+import time
 
 import httpx
 import pytest
@@ -133,3 +134,70 @@ def test_cli_access_rules():
         {"type": "regex", "pattern": "^x$", "effect": "allow"},
     ]
     assert kvlist(["a=1", "b="]) == {"a": "1", "b": ""}
+
+
+def test_activate_token_key_signs_challenge(tmp_path):
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding, PrivateFormat, NoEncryption,
+    )
+
+    key = Ed25519PrivateKey.generate()
+    key_path = tmp_path / "id_ed25519"
+    key_path.write_bytes(key.private_bytes(
+        Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()))
+    challenge = b"0123456789abcdef0123456789abcdef"
+    seen = {}
+    counts = {"challenges": 0, "logins": 0}
+
+    def h(req):
+        if req.url.path == "/api/services":
+            assert req.headers["authorization"] == "Bearer activated-2"
+            return ok([])
+        body = json.loads(req.content)
+        if req.url.path == "/api/auth/token-key/challenge":
+            counts["challenges"] += 1
+            assert body == {"token_id": "tid"}
+            return ok({
+                "challenge_id": f"cid{counts['challenges']}",
+                "challenge": base64.urlsafe_b64encode(challenge).decode().rstrip("="),
+                "expires_in": 120,
+            })
+        assert req.url.path == "/api/auth/token-key/login"
+        counts["logins"] += 1
+        seen.update(body)
+        # The first credential is already expired; the client must sign a
+        # fresh challenge transparently before the next API call.
+        exp = 1 if counts["logins"] == 1 else int(time.time()) + 3600
+        return ok({
+            "token": f"activated-{counts['logins']}",
+            "name": "u", "roles": [], "expires_at": exp,
+        })
+
+    c = make_client(h)
+    r = c.activate_token_key("tid", str(key_path))
+    assert r["token"] == "activated-1"
+    assert c.token == "activated-1"
+    assert seen["challenge_id"] == "cid1"
+    sig = base64.urlsafe_b64decode(seen["signature"] + "==")
+    key.public_key().verify(sig, b"ddm/token-key-login/v1\0" + challenge)
+
+    assert c.services() == []
+    assert counts == {"challenges": 2, "logins": 2}
+    assert c.token == "activated-2"
+
+
+def test_activate_token_key_rejects_non_ed25519(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding, PrivateFormat, NoEncryption,
+    )
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key_path = tmp_path / "id_rsa"
+    key_path.write_bytes(key.private_bytes(
+        Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()))
+
+    c = DdmClient("http://test")
+    with pytest.raises(DdmError, match="Ed25519"):
+        c.activate_token_key("tid", str(key_path))

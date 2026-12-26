@@ -21,6 +21,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--user", default=os.environ.get("DDM_USER"))
     p.add_argument("--password", default=os.environ.get("DDM_PASSWORD"))
     p.add_argument("--token", default=os.environ.get("DDM_TOKEN"))
+    p.add_argument("--token-id", default=os.environ.get("DDM_TOKEN_ID"),
+                   help="key-bound token id to activate")
+    p.add_argument("--token-key", default=os.environ.get("DDM_TOKEN_KEY"),
+                   help="OpenSSH Ed25519 private key for --token-id")
     p.add_argument("--json", action="store_true", help="raw JSON output")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -182,6 +186,10 @@ async def _stream_exec(client: DdmClient, exec_id: str) -> int:
 
 def get_client(args) -> DdmClient:
     c = DdmClient(args.url, token=args.token or "")
+    if not c.token and args.token_id:
+        if not args.token_key:
+            raise DdmError(0, "--token-id requires --token-key")
+        c.activate_token_key(args.token_id, args.token_key)
     if not c.token:
         user = args.user or input("user: ")
         pw = args.password or getpass.getpass("password: ")

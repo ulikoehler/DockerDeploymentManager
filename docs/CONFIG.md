@@ -137,6 +137,25 @@ account and subuid/subgid ranges out of band first.
 | `policy_floor` | `default_policy` | policy every compose write must satisfy, enforced agent-side regardless of the submitting user; `unrestricted` disables the floor |
 | `unit_edit_requires` | `admin` | role needed to write raw unit files |
 | `policies` | see below | named `ComposePolicy` map |
+| `webauthn` | localhost development defaults | passkey relying-party settings; set explicitly for production |
+
+Passkeys use WebAuthn and are bound to the relying-party id and browser
+origin. For a production host configure for example:
+
+```yaml
+security:
+  webauthn:
+    rp_id: ddm.example.com          # bare host name, no scheme/port
+    rp_name: DDM
+    origins:
+      - https://ddm.example.com     # exact browser-visible origin(s)
+    allow_subdomains: false
+    allow_any_port: false
+```
+
+With no explicit `origins`, DDM uses `http://localhost:8080` for local
+development, or `https://<rp_id>` when only `rp_id` is set. HTTPS is required
+except on localhost.
 
 A `ComposePolicy` (all keys optional, strict defaults):
 
@@ -289,6 +308,13 @@ users:
 — even `unrestricted`. Omit the block to get the secure defaults shown
 above; set individual flags to `false` to allow that capability. Admins
 are exempt (see docs/SECURITY.md §4).
+
+Passkey enrollment adds a `passkeys:` list to the user entry. Entries contain
+a base64url credential `id`, optional display `name`, `created_at` timestamp
+and the public WebAuthn credential material/counter state needed for future
+assertions. They contain no secret key material and are normally managed only
+through `/api/auth/passkeys*` rather than edited by hand. `token_version` is
+an internal revocation counter bumped on password changes.
 
 Access rules are evaluated in order; first match wins. No match →
 `security.default_access`. Admins bypass access rules and feature flags.

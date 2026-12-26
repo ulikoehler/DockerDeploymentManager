@@ -578,9 +578,66 @@ pub enum CryptoOp {
         /// parent's scope doesn't carry it.
         read_other_service_files: bool,
         name: Option<String>,
+        /// Optional OpenSSH Ed25519 public key (`ssh-ed25519 ...`). When
+        /// present, no bearer secret is handed out: the record is a
+        /// key-bound grant and the private key must sign a challenge to
+        /// obtain a short-lived API bearer token.
+        #[serde(default)]
+        public_key: Option<String>,
     },
     Verify {
         token: String,
+    },
+    /// Start passkey registration for the authenticated user. Returns a
+    /// WebAuthn creation challenge plus an opaque ceremony id.
+    PasskeyRegisterStart {
+        token: String,
+        /// Human label for the key ("laptop", "yubikey", ...).
+        name: Option<String>,
+    },
+    /// Finish passkey registration. The state stays inside the agent and
+    /// the ceremony id is single-use.
+    PasskeyRegisterFinish {
+        token: String,
+        ceremony_id: String,
+        credential: serde_json::Value,
+    },
+    /// List passkey metadata for the authenticated user.
+    PasskeysList {
+        token: String,
+    },
+    /// Delete one of the authenticated user's passkeys by credential id.
+    PasskeyDelete {
+        token: String,
+        credential_id: String,
+    },
+    /// Start username-bound passkey login. Public endpoint; challenge
+    /// state remains agent-side.
+    PasskeyLoginStart {
+        name: String,
+        #[serde(default)]
+        ip: Option<String>,
+    },
+    /// Finish passkey login and issue a normal session token.
+    PasskeyLoginFinish {
+        ceremony_id: String,
+        credential: serde_json::Value,
+        #[serde(default)]
+        ip: Option<String>,
+        #[serde(default)]
+        ua: Option<String>,
+    },
+    /// Request a one-time challenge for a public-key-bound token. Public
+    /// endpoint; the challenge itself grants nothing.
+    TokenKeyChallenge {
+        token_id: String,
+    },
+    /// Redeem a signed token challenge for a short-lived bearer credential.
+    TokenKeyLogin {
+        challenge_id: String,
+        /// base64url or standard-base64 encoded raw Ed25519 signature over
+        /// `b"ddm/token-key-login/v1\0" + challenge`.
+        signature: String,
     },
     /// Admin: return all users (the agent owns users.yaml).
     UsersList {
@@ -846,6 +903,19 @@ pub struct TokenRecord {
     /// Optional human label so tokens are identifiable in the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Role snapshot for key-bound grants. Ordinary bearer tokens do not
+    /// need this (their roles live in the JWT); it is only used when a
+    /// public-key-bound record later mints a short-lived child credential.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// User token version at grant issuance. Key-bound children must not
+    /// survive password rotation, just like ordinary JWTs.
+    #[serde(default)]
+    pub sv: u64,
+    /// Normalized OpenSSH Ed25519 public key for asymmetrically activated
+    /// tokens. Presence means this record is not itself bearer-usable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

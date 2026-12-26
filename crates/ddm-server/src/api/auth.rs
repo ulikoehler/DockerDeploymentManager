@@ -161,6 +161,11 @@ pub struct TokenRequest {
     /// Optional human label shown in the token list (max 80 chars).
     #[serde(default)]
     pub name: Option<String>,
+    /// Optional OpenSSH Ed25519 public key (`ssh-ed25519 ...`). When set,
+    /// no bearer secret is returned: the minted record is key-bound and is
+    /// activated by signing a one-time challenge with the private key.
+    #[serde(default)]
+    pub public_key: Option<String>,
 }
 
 /// `service_creates` request value: `true` → default limit 1, a number →
@@ -186,6 +191,10 @@ impl ServiceCreateLimit {
 pub struct TokenResponse {
     pub token: String,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
+    #[serde(default)]
+    pub public_key_auth: bool,
 }
 
 /// Issue a time-limited, optionally scope-restricted token — e.g. for MCP
@@ -195,6 +204,12 @@ pub async fn issue_token(
     State(state): State<AppState>,
     Json(req): Json<TokenRequest>,
 ) -> Result<Json<crate::auth::SuccessResponse<TokenResponse>>, Response> {
+    // Validate input syntax up front so malformed keys are a client error
+    // (the agent validates again authoritatively before minting).
+    if let Some(key) = req.public_key.as_deref() {
+        crate::agent::core::parse_ssh_ed25519_public_key(key)
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+    }
     // The agent verifies the parent token, intersects scopes and caps the
     // lifetime itself — the server cannot widen or extend what it relays.
     let now = chrono::Utc::now().timestamp();
@@ -213,11 +228,14 @@ pub async fn issue_token(
             browser_login: req.browser_login,
             read_other_service_files: req.read_other_service_files,
             name: req.name.clone(),
+            public_key: req.public_key.clone(),
         })
         .await
         .map_err(|e| crate::auth::error_response(StatusCode::UNAUTHORIZED, format!("{e:#}")))?;
     let token = v["token"].as_str().unwrap_or_default().to_string();
     let expires_at = v["expires_at"].as_i64().unwrap_or(now);
+    let token_id = v["token_id"].as_str().map(str::to_string);
+    let public_key_auth = v["public_key_auth"].as_bool().unwrap_or(false);
     let fmt = |v: &Option<Vec<String>>| match v {
         Some(s) if !s.is_empty() => s.join(","),
         Some(_) => "none".into(),
@@ -242,7 +260,229 @@ pub async fn issue_token(
     state
         .audit
         .record(&user.user.name, "token_issue", "session", &detail);
-    Ok(ok(TokenResponse { token, expires_at }))
+    Ok(ok(TokenResponse {
+        token,
+        expires_at,
+        token_id,
+        public_key_auth,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Passkeys (WebAuthn)
+// ---------------------------------------------------------------------------
+
+fn login_response_from_agent(v: serde_json::Value) -> LoginResponse {
+    LoginResponse {
+        token: v["token"].as_str().unwrap_or_default().to_string(),
+        name: v["user"]["name"]
+            .as_str()
+            .or_else(|| v["name"].as_str())
+            .unwrap_or_default()
+            .to_string(),
+        roles: serde_json::from_value(v["user"]["roles"].clone())
+            .or_else(|_| serde_json::from_value(v["roles"].clone()))
+            .unwrap_or_default(),
+        expires_at: v["expires_at"].as_i64().unwrap_or(0),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyRegisterStartRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn passkey_register_start(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PasskeyRegisterStartRequest>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeyRegisterStart {
+            token: user.token.clone(),
+            name: req.name,
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(ok(v))
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyRegisterFinishRequest {
+    pub ceremony_id: String,
+    pub credential: serde_json::Value,
+}
+
+pub async fn passkey_register_finish(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PasskeyRegisterFinishRequest>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeyRegisterFinish {
+            token: user.token.clone(),
+            ceremony_id: req.ceremony_id,
+            credential: req.credential,
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    state
+        .audit
+        .record(&user.user.name, "passkey_register", "passkey", "");
+    Ok(ok(v))
+}
+
+pub async fn passkeys_list(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeysList {
+            token: user.token.clone(),
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(ok(v))
+}
+
+pub async fn passkey_delete(
+    user: AuthUser,
+    State(state): State<AppState>,
+    axum::extract::Path(credential_id): axum::extract::Path<String>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeyDelete {
+            token: user.token.clone(),
+            credential_id: credential_id.clone(),
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    state
+        .audit
+        .record(&user.user.name, "passkey_delete", &credential_id, "");
+    Ok(ok(v))
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyLoginStartRequest {
+    pub name: String,
+}
+
+pub async fn passkey_login_start(
+    State(state): State<AppState>,
+    addr: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Json(req): Json<PasskeyLoginStartRequest>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeyLoginStart {
+            name: req.name,
+            ip: addr.map(|a| a.0.ip().to_string()),
+        })
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("too many failed attempts") || msg.contains("too many pending") {
+                crate::auth::error_response(StatusCode::TOO_MANY_REQUESTS, msg)
+            } else {
+                // Do not turn account existence or server-side WebAuthn
+                // details into an unauthenticated oracle.
+                bad_request("passkey login unavailable")
+            }
+        })?;
+    Ok(ok(v))
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyLoginFinishRequest {
+    pub ceremony_id: String,
+    pub credential: serde_json::Value,
+}
+
+pub async fn passkey_login_finish(
+    State(state): State<AppState>,
+    addr: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    ua_header: Option<axum_extra::TypedHeader<axum_extra::headers::UserAgent>>,
+    Json(req): Json<PasskeyLoginFinishRequest>,
+) -> Result<Json<crate::auth::SuccessResponse<LoginResponse>>, Response> {
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeyLoginFinish {
+            ceremony_id: req.ceremony_id,
+            credential: req.credential,
+            ip: addr.map(|a| a.0.ip().to_string()),
+            ua: ua_header.map(|h| h.as_str().to_string()),
+        })
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("too many failed attempts") {
+                crate::auth::error_response(StatusCode::TOO_MANY_REQUESTS, msg)
+            } else {
+                bad_request("passkey authentication failed")
+            }
+        })?;
+    let out = login_response_from_agent(v);
+    state
+        .audit
+        .record(&out.name, "passkey_login", "session", "token issued");
+    Ok(ok(out))
+}
+
+// ---------------------------------------------------------------------------
+// Public-key-bound token activation
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct TokenKeyChallengeRequest {
+    /// The `token_id`/`jti` returned when the key-bound token was minted.
+    pub token_id: String,
+}
+
+pub async fn token_key_challenge(
+    State(state): State<AppState>,
+    Json(req): Json<TokenKeyChallengeRequest>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::TokenKeyChallenge {
+            token_id: req.token_id,
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(ok(v))
+}
+
+#[derive(Deserialize)]
+pub struct TokenKeyLoginRequest {
+    pub challenge_id: String,
+    /// Raw Ed25519 signature over `b"ddm/token-key-login/v1\0" +
+    /// challenge`, base64url or standard base64 encoded.
+    pub signature: String,
+}
+
+pub async fn token_key_login(
+    State(state): State<AppState>,
+    Json(req): Json<TokenKeyLoginRequest>,
+) -> Result<Json<crate::auth::SuccessResponse<LoginResponse>>, Response> {
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::TokenKeyLogin {
+            challenge_id: req.challenge_id,
+            signature: req.signature,
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let out = login_response_from_agent(v);
+    state
+        .audit
+        .record(&out.name, "token_key_login", "session", "token issued");
+    Ok(ok(out))
 }
 
 #[derive(Deserialize)]
@@ -273,8 +513,8 @@ pub async fn token_login(
     }))
 }
 
-/// List minted tokens: admins see all, other users only their own.
-/// Session tokens are not registered and never appear here.
+/// List registered sessions and minted tokens: admins see all, other
+/// users only their own.
 pub async fn tokens_list(
     user: AuthUser,
     State(state): State<AppState>,

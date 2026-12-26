@@ -16,7 +16,13 @@ MCP-connected agents; keep it in sync with `crates/ddm-server/src/mcp.rs`.
   create), `manage_created` (token may fully manage services it created
   itself, even outside its `services` allowlist), `create_domain`,
   `browser_login` and `read_other_service_files`. Scoped tokens only ever
-  narrow permissions.
+  narrow permissions. A token can alternatively be minted with an OpenSSH
+  Ed25519 `public_key`; then no reusable bearer secret is handed out. The
+  response contains a `token_id`, which the client activates by calling
+  `POST /api/auth/token-key/challenge`, signing
+  `b"ddm/token-key-login/v1\0" + decoded_challenge` with the matching
+  private key, and redeeming it at
+  `POST /api/auth/token-key/login` for a short-lived bearer credential.
 - **Async operations**: long-running calls (git clone/pull, backup run,
   restores, command execution, systemd restarts) return an
   `execution_id`. Poll it with `execution_get` until `status` is
@@ -346,7 +352,10 @@ tar/tar.gz archives. Same auth and path protections as the file API.
 **Operate safely with scoped tokens**
 Mint short-lived tokens with the narrowest scope (`services`, `actions`,
 `ops`, `service_creates`, `manage_created`, `create_domain`,
-`browser_login`, `read_other_service_files`). `browser_login:false` keeps the token usable as an
+`browser_login`, `read_other_service_files`). For automation that can hold
+an Ed25519 private key, prefer `public_key` over a long-lived symmetric
+bearer token: only short-lived activated credentials become bearer tokens.
+`browser_login:false` keeps the token usable as an
 API/MCP bearer credential but blocks exchanging it for a browser
 session (`/api/auth/token-login`) — default is allowed.
 `read_other_service_files:true` (default off) allows *read-only* file

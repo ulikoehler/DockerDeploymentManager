@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
+use webauthn_rs::prelude::Passkey;
 
 // ---------------------------------------------------------------------------
 // Schema (users.yaml)
@@ -47,6 +48,28 @@ pub struct User {
     /// the admin role are restricted again.
     #[serde(default)]
     pub restrictions: UserRestrictions,
+    /// Registered passkeys (WebAuthn credentials). These contain public
+    /// keys and authenticator metadata only — no secret material.
+    #[serde(default)]
+    pub passkeys: Vec<PasskeyEntry>,
+}
+
+/// One registered WebAuthn passkey. `id` is the base64url credential id
+/// used by management endpoints; `credential` is the full public credential
+/// required for future assertions (including counter/backup state).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub created_at: i64,
+    pub credential: Passkey,
+}
+
+/// Stable base64url encoding used for passkey credential ids.
+pub fn passkey_id(id: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id)
 }
 
 /// Per-user restrictions on dangerous compose features. Each flag, when
@@ -444,6 +467,7 @@ pub fn cli_add_user(
         compose_policy: None,
         token_version: 0,
         restrictions: crate::users::UserRestrictions::default(),
+        passkeys: vec![],
     });
     Ok(())
 }
@@ -554,6 +578,7 @@ mod security_tests {
             compose_policy: None,
             token_version: 0,
             restrictions: crate::users::UserRestrictions::default(),
+            passkeys: vec![],
         });
         write_users_atomic(&path, &f).unwrap();
         let store = UserStore::load(&path).unwrap();

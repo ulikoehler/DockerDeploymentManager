@@ -14,6 +14,17 @@ Config via env or flags: `DDM_URL` (default `http://localhost:8080`),
 `DDM_USER`, `DDM_PASSWORD`, or `DDM_TOKEN` (skips login).
 `--json` for raw JSON output.
 
+For public-key-bound tokens, set `DDM_TOKEN_ID` plus `DDM_TOKEN_KEY` (or use
+`--token-id`/`--token-key`) instead of `DDM_TOKEN`; the client signs the
+server's one-time challenge with the OpenSSH Ed25519 private key, uses the
+resulting short-lived token, and transparently reactivates it before expiry:
+
+```bash
+# once: create a dedicated key if needed, then paste id_ddm.pub when minting
+ssh-keygen -t ed25519 -f ~/.ssh/id_ddm
+DDM_TOKEN_ID=<token-id> DDM_TOKEN_KEY=~/.ssh/id_ddm ddm services
+```
+
 ```
 ddm login
 ddm services
@@ -53,6 +64,9 @@ from ddm_client import DdmClient
 
 c = DdmClient("http://localhost:8080")
 c.login("admin", "secret")
+
+# or activate a key-bound token (no long-lived bearer secret involved):
+# c.activate_token_key("<token-id>", "~/.ssh/id_ed25519")
 
 for s in c.services():
     print(s["name"], s["running"], "/", s["total"])

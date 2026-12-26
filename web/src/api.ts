@@ -116,9 +116,38 @@ export const apiIssueToken = (body: {
   browser_login?: boolean;
   read_other_service_files?: boolean;
   name?: string;
-}) => api<{ token: string; expires_at: number }>('/api/auth/token', { method: 'POST', body });
+  public_key?: string;
+}) => api<{ token: string; expires_at: number; token_id?: string; public_key_auth?: boolean }>(
+  '/api/auth/token',
+  { method: 'POST', body },
+);
 export const apiTokenLogin = (token: string) =>
   api<LoginResult>('/api/auth/token-login', { method: 'POST', body: { token } });
+export const apiPasskeyRegisterStart = (name?: string) =>
+  api<any>('/api/auth/passkey/register/start', { method: 'POST', body: { name } });
+export const apiPasskeyRegisterFinish = (ceremonyId: string, credential: unknown) =>
+  api<any>('/api/auth/passkey/register/finish', {
+    method: 'POST',
+    body: { ceremony_id: ceremonyId, credential },
+  });
+export const apiPasskeys = () =>
+  api<{ passkeys: any[] }>('/api/auth/passkeys').then((r) => r.passkeys ?? []);
+export const apiPasskeyDelete = (id: string) =>
+  api<any>(`/api/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export const apiPasskeyLoginStart = (name: string) =>
+  api<any>('/api/auth/passkey/login/start', { method: 'POST', body: { name } });
+export const apiPasskeyLoginFinish = (ceremonyId: string, credential: unknown) =>
+  api<LoginResult>('/api/auth/passkey/login/finish', {
+    method: 'POST',
+    body: { ceremony_id: ceremonyId, credential },
+  });
+export const apiTokenKeyChallenge = (tokenId: string) =>
+  api<any>('/api/auth/token-key/challenge', { method: 'POST', body: { token_id: tokenId } });
+export const apiTokenKeyLogin = (challengeId: string, signature: string) =>
+  api<LoginResult>('/api/auth/token-key/login', {
+    method: 'POST',
+    body: { challenge_id: challengeId, signature },
+  });
 export const apiServices = () => api<ServiceSummary[]>('/api/services');
 export const apiService = (name: string) => api(`/api/services/${name}`);
 export const apiAction = (name: string, action: string) =>

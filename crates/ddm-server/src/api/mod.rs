@@ -36,6 +36,29 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/auth/me", get(auth::me))
         .route("/api/auth/token", post(auth::issue_token))
         .route("/api/auth/token-login", post(auth::token_login))
+        .route(
+            "/api/auth/passkey/register/start",
+            post(auth::passkey_register_start),
+        )
+        .route(
+            "/api/auth/passkey/register/finish",
+            post(auth::passkey_register_finish),
+        )
+        .route("/api/auth/passkeys", get(auth::passkeys_list))
+        .route("/api/auth/passkeys/:id", delete(auth::passkey_delete))
+        .route(
+            "/api/auth/passkey/login/start",
+            post(auth::passkey_login_start),
+        )
+        .route(
+            "/api/auth/passkey/login/finish",
+            post(auth::passkey_login_finish),
+        )
+        .route(
+            "/api/auth/token-key/challenge",
+            post(auth::token_key_challenge),
+        )
+        .route("/api/auth/token-key/login", post(auth::token_key_login))
         .route("/api/auth/tokens", get(auth::tokens_list))
         .route("/api/auth/tokens/:jti", delete(auth::revoke_token))
         .route("/api/auth/logout-all", post(auth::logout_all))

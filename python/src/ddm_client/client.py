@@ -9,8 +9,11 @@ Usage:
 
 from __future__ import annotations
 
+import base64
 import json
-from dataclasses import dataclass
+import os
+import time
+from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
 import httpx
@@ -28,6 +31,10 @@ class DdmClient:
     base_url: str
     token: str = ""
     timeout: float = 30.0
+    _token_key_auth: tuple[str, str, str | bytes | None] | None = field(
+        default=None, init=False, repr=False)
+    _token_key_expires_at: float = field(default=0, init=False, repr=False)
+    _token_key_refreshing: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.base_url = self.base_url.rstrip("/")
@@ -35,8 +42,21 @@ class DdmClient:
 
     # -- transport -----------------------------------------------------------
 
+    def _refresh_token_key_if_needed(self) -> None:
+        """Renew an activated key-bound credential shortly before expiry."""
+        if (not self._token_key_auth or self._token_key_refreshing
+                or time.time() < self._token_key_expires_at - 30):
+            return
+        token_id, key_path, password = self._token_key_auth
+        self._token_key_refreshing = True
+        try:
+            self.activate_token_key(token_id, key_path, password)
+        finally:
+            self._token_key_refreshing = False
+
     def _req(self, method: str, path: str, body: Any = None,
              params: dict | None = None) -> Any:
+        self._refresh_token_key_if_needed()
         headers = {}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -74,6 +94,66 @@ class DdmClient:
 
     def logout_all(self) -> None:
         self._req("POST", "/api/auth/logout-all")
+
+    def token_key_challenge(self, token_id: str) -> dict:
+        """Request a one-time activation challenge for a key-bound token."""
+        return self._req("POST", "/api/auth/token-key/challenge",
+                         {"token_id": token_id})
+
+    def token_key_login(self, challenge_id: str, signature: str) -> dict:
+        """Redeem a signed challenge and store the resulting short-lived token."""
+        r = self._req("POST", "/api/auth/token-key/login",
+                      {"challenge_id": challenge_id, "signature": signature})
+        self.token = r["token"]
+        return r
+
+    def activate_token_key(self, token_id: str, private_key_path: str,
+                           password: str | bytes | None = None) -> dict:
+        """Activate a public-key-bound token using an OpenSSH Ed25519 key.
+
+        `token_id` is the id returned when the token was minted. No reusable
+        bearer secret is involved: this method signs the server's one-time
+        challenge and stores the resulting short-lived session token. The
+        activation parameters are kept in client memory so the credential can
+        be renewed automatically shortly before it expires.
+        """
+        try:
+            from cryptography.hazmat.primitives.serialization import (
+                load_ssh_private_key,
+            )
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PrivateKey,
+            )
+        except ImportError as e:  # pragma: no cover - dependency is declared
+            raise DdmError(0, "cryptography is required for token-key login") from e
+
+        try:
+            key_bytes = open(os.path.expanduser(private_key_path), "rb").read()
+        except OSError as e:
+            raise DdmError(0, f"cannot read token key: {e}") from e
+        pw = password.encode() if isinstance(password, str) else password
+        try:
+            key = load_ssh_private_key(key_bytes, password=pw)
+        except (TypeError, ValueError) as e:
+            raise DdmError(0, f"cannot load OpenSSH private key: {e}") from e
+        if not isinstance(key, Ed25519PrivateKey):
+            raise DdmError(0, "token-key login requires an Ed25519 private key")
+
+        ch = self.token_key_challenge(token_id)
+        raw = ch["challenge"]
+        raw += "=" * ((4 - len(raw) % 4) % 4)
+        challenge = base64.urlsafe_b64decode(raw)
+        # Domain-separation prefix enforced by the server; clients never sign
+        # an attacker-chosen raw message merely because it fits in 32 bytes.
+        signed = b"ddm/token-key-login/v1\0" + challenge
+        sig = base64.urlsafe_b64encode(key.sign(signed)).decode().rstrip("=")
+        r = self.token_key_login(ch["challenge_id"], sig)
+        # Activated credentials are capped server-side (currently at one
+        # hour). Keep the activation material in-process so unattended
+        # automation can transparently re-sign a fresh one-time challenge.
+        self._token_key_auth = (token_id, private_key_path, password)
+        self._token_key_expires_at = float(r.get("expires_at") or 0)
+        return r
 
     # -- services -------------------------------------------------------------
 

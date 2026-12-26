@@ -575,6 +575,741 @@ async fn token_login_respects_browser_login_flag() {
     );
 }
 
+fn ssh_string(bytes: &[u8]) -> Vec<u8> {
+    let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn openssh_ed25519_public_key(key: &ed25519_dalek::VerifyingKey) -> String {
+    use base64::Engine;
+    let mut wire = ssh_string(b"ssh-ed25519");
+    wire.extend_from_slice(&ssh_string(&key.to_bytes()));
+    format!(
+        "ssh-ed25519 {} ddm-test",
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    )
+}
+
+/// Key-bound tokens mint no bearer secret. Activation is a one-shot
+/// challenge signed by the registered Ed25519 private key; the resulting
+/// short-lived credential carries the original grant's scope. Revoking the
+/// grant prevents further activations.
+#[tokio::test]
+async fn key_bound_token_challenge_login() {
+    use base64::Engine;
+    let h = harness().await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+
+    use rand::RngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let wrong = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let public_key = openssh_ed25519_public_key(&signing.verifying_key());
+
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token",
+        Some(&admin),
+        Some(serde_json::json!({
+            "ttl_minutes": 30,
+            "services": ["svc_a"],
+            "public_key": public_key,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "key-bound mint failed: {j}");
+    assert_eq!(j.pointer("/data/token").and_then(|v| v.as_str()), Some(""));
+    assert_eq!(
+        j.pointer("/data/public_key_auth").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let token_id = j
+        .pointer("/data/token_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    assert!(!token_id.is_empty());
+
+    // The token id is only an activation identifier, never a bearer token.
+    let (st, _, _) = call(&h.app, "GET", "/api/services", Some(&token_id), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Even the never-returned grant JWT shape is not bearer-usable: only
+    // credentials explicitly marked as key-activated may carry this jti.
+    let now = chrono::Utc::now().timestamp();
+    let unsigned_grant_claims = crate::auth::Claims {
+        sub: "admin".into(),
+        roles: vec!["admin".into()],
+        exp: now + 1800,
+        iat: now,
+        gen: 0,
+        scope: None,
+        sv: 0,
+        jti: Some(token_id.clone()),
+        key_activated: false,
+    };
+    let grant_jwt = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &unsigned_grant_claims,
+        &jsonwebtoken::EncodingKey::from_secret("test-secret".as_bytes()),
+    )
+    .unwrap();
+    let (st, _, _) = call(&h.app, "GET", "/api/services", Some(&grant_jwt), None).await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "unactivated key-bound grant JWT was bearer-usable"
+    );
+
+    let challenge = |app: &Router<()>, token_id: &str| {
+        let app = app.clone();
+        let token_id = token_id.to_string();
+        async move {
+            let (st, _, j) = call(
+                &app,
+                "POST",
+                "/api/auth/token-key/challenge",
+                None,
+                Some(serde_json::json!({"token_id": token_id})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "challenge failed: {j}");
+            (
+                j.pointer("/data/challenge_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+                    .to_string(),
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(
+                        j.pointer("/data/challenge")
+                            .and_then(|v| v.as_str())
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            )
+        }
+    };
+    let sign_b64 = |key: &ed25519_dalek::SigningKey, msg: &[u8]| {
+        use ed25519_dalek::Signer;
+        let msg = crate::agent::core::token_key_signing_message(msg);
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.sign(&msg).to_bytes())
+    };
+
+    // Wrong key is rejected.
+    let (challenge_id, msg) = challenge(&h.app, &token_id).await;
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token-key/login",
+        None,
+        Some(serde_json::json!({
+            "challenge_id": challenge_id,
+            "signature": sign_b64(&wrong, &msg),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "wrong key accepted: {j}");
+
+    // Even the correct key is rejected when it signs only the raw challenge:
+    // activation requires DDM's domain-separation prefix.
+    let (challenge_id, msg) = challenge(&h.app, &token_id).await;
+    let raw_signature = {
+        use ed25519_dalek::Signer;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signing.sign(&msg).to_bytes())
+    };
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token-key/login",
+        None,
+        Some(serde_json::json!({
+            "challenge_id": challenge_id,
+            "signature": raw_signature,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "raw-message signature accepted: {j}"
+    );
+
+    // Correct key and correctly domain-separated message activate a scoped short-token.
+    let (challenge_id, msg) = challenge(&h.app, &token_id).await;
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token-key/login",
+        None,
+        Some(serde_json::json!({
+            "challenge_id": challenge_id,
+            "signature": sign_b64(&signing, &msg),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "correct key rejected: {j}");
+    let activated = j
+        .pointer("/data/token")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    assert!(!activated.is_empty());
+    assert_eq!(
+        j.pointer("/data/name").and_then(|v| v.as_str()),
+        Some("admin")
+    );
+    // Activation preserves the grant jti — creation caps and manage-created
+    // ownership are keyed by it and must not reset on every activation.
+    let activated_jwt = h
+        .state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::Verify {
+            token: activated.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        activated_jwt
+            .pointer("/claims/jti")
+            .and_then(|v| v.as_str()),
+        Some(token_id.as_str())
+    );
+
+    // Challenges are single-use.
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token-key/login",
+        None,
+        Some(serde_json::json!({
+            "challenge_id": challenge_id,
+            "signature": sign_b64(&signing, &msg),
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "challenge replay accepted: {j}"
+    );
+
+    // Scope survived activation: svc_a visible, svc_b is not.
+    let (st, _, j) = call(&h.app, "GET", "/api/services", Some(&activated), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(service_names(&j), vec!["svc_a"]);
+
+    // Revoking the original grant stops future activations.
+    let (st, _, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/auth/tokens/{token_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token-key/challenge",
+        None,
+        Some(serde_json::json!({"token_id": token_id})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "revoked grant challenged: {j}");
+    // Already activated credentials die with the grant they derive from.
+    let (st, _, _) = call(&h.app, "GET", "/api/services", Some(&activated), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+/// Creation caps and manage-created ownership are keyed by the grant's
+/// original jti. Re-activating a key-bound token must not reset the cap,
+/// and the activated credential must retain access to the service it
+/// created even with an otherwise empty service allowlist.
+#[tokio::test]
+async fn key_bound_token_creation_cap_survives_reactivation() {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+    use rand::RngCore;
+
+    let h = harness().await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let public_key = openssh_ed25519_public_key(&signing.verifying_key());
+
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token",
+        Some(&admin),
+        Some(serde_json::json!({
+            "ttl_minutes": 30,
+            "services": [],
+            "service_creates": 1,
+            "manage_created": true,
+            "public_key": public_key,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "key-bound creator mint failed: {j}");
+    let token_id = j
+        .pointer("/data/token_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let activate = |app: &Router<()>| {
+        let app = app.clone();
+        let token_id = token_id.clone();
+        let signing = signing.clone();
+        async move {
+            let (st, _, j) = call(
+                &app,
+                "POST",
+                "/api/auth/token-key/challenge",
+                None,
+                Some(serde_json::json!({"token_id": token_id})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "challenge failed: {j}");
+            let challenge_id = j
+                .pointer("/data/challenge_id")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string();
+            let msg = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(
+                    j.pointer("/data/challenge")
+                        .and_then(|v| v.as_str())
+                        .unwrap(),
+                )
+                .unwrap();
+            let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                signing
+                    .sign(&crate::agent::core::token_key_signing_message(&msg))
+                    .to_bytes(),
+            );
+            let (st, _, j) = call(
+                &app,
+                "POST",
+                "/api/auth/token-key/login",
+                None,
+                Some(serde_json::json!({
+                    "challenge_id": challenge_id,
+                    "signature": signature,
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "activation failed: {j}");
+            j.pointer("/data/token")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let compose = serde_json::json!({
+        "compose": "services:\n  app:\n    image: alpine\n    command: sleep 9\n",
+    });
+    let first = activate(&h.app).await;
+    // Admin-minted service scopes carry operator (admin implies it); the
+    // activation role intersection must preserve that implication.
+    let activated_claims = h
+        .state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::Verify {
+            token: first.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(activated_claims
+        .pointer("/claims/roles")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .any(|r| r.as_str() == Some("operator")));
+    let mut body = compose.clone();
+    body["name"] = serde_json::json!("keycap-a");
+    let (st, _, j) = call(&h.app, "POST", "/api/services", Some(&first), Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "first creation failed: {j}");
+
+    // The first activation both reaches its cap and retains manage-created
+    // access to the new service despite `services: []`.
+    let (st, _, j) = call(&h.app, "GET", "/api/services/keycap-a", Some(&first), None).await;
+    assert_eq!(st, StatusCode::OK, "created service not manageable: {j}");
+    let mut body = compose.clone();
+    body["name"] = serde_json::json!("keycap-b");
+    let (st, _, j) = call(&h.app, "POST", "/api/services", Some(&first), Some(body)).await;
+    assert_ne!(st, StatusCode::OK, "creation cap bypassed: {j}");
+
+    // A fresh activation is a new bearer credential but the same grant/jti,
+    // so the creation count does not reset.
+    let second = activate(&h.app).await;
+    assert_ne!(first, second);
+    let mut body = compose;
+    body["name"] = serde_json::json!("keycap-b");
+    let (st, _, j) = call(&h.app, "POST", "/api/services", Some(&second), Some(body)).await;
+    assert_ne!(st, StatusCode::OK, "reactivation reset creation cap: {j}");
+    assert!(
+        !h._dir.path().join("svc/keycap-b").exists(),
+        "cap-bypassing service was created"
+    );
+}
+
+/// A key-bound grant is tied to the user's token generation just like a
+/// bearer JWT: password rotation prevents any further activations.
+#[tokio::test]
+async fn key_bound_token_password_rotation_revokes_grant() {
+    use rand::RngCore;
+
+    let h = harness().await;
+    let (_, viewer) = login(&h.app, "viewer", PASSWORD).await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let public_key = openssh_ed25519_public_key(&signing.verifying_key());
+
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token",
+        Some(&viewer),
+        Some(serde_json::json!({"ttl_minutes": 30, "public_key": public_key})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "viewer key-bound mint failed: {j}");
+    let token_id = j
+        .pointer("/data/token_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let (st, _, j) = call(
+        &h.app,
+        "PUT",
+        "/api/users/viewer/password",
+        Some(&admin),
+        Some(serde_json::json!({"password": "new-viewer-password"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "password rotation failed: {j}");
+
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token-key/challenge",
+        None,
+        Some(serde_json::json!({"token_id": token_id})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "rotated grant challenged: {j}");
+}
+
+#[tokio::test]
+async fn key_bound_token_rejects_non_ed25519_or_malformed_keys() {
+    let h = harness().await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    for key in [
+        "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB test",
+        "ssh-ed25519 not-base64 test",
+        "ed25519 AAAA test",
+    ] {
+        let (st, _, j) = call(
+            &h.app,
+            "POST",
+            "/api/auth/token",
+            Some(&admin),
+            Some(serde_json::json!({"ttl_minutes": 5, "public_key": key})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{key} accepted: {j}");
+    }
+}
+
+#[tokio::test]
+async fn key_bound_token_rejects_weak_ed25519_keys() {
+    use base64::Engine;
+    let h = harness().await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    // Compressed Edwards identity point: valid encoding, but small-order and
+    // therefore forgeable under non-strict Ed25519 verification.
+    let mut wire = ssh_string(b"ssh-ed25519");
+    let mut identity = vec![1u8];
+    identity.extend_from_slice(&[0u8; 31]);
+    wire.extend_from_slice(&ssh_string(&identity));
+    let key = format!(
+        "ssh-ed25519 {} weak",
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    );
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token",
+        Some(&admin),
+        Some(serde_json::json!({"ttl_minutes": 5, "public_key": key})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "weak key accepted: {j}");
+}
+
+/// Passkey ceremonies are authenticated, bound to the calling account, and
+/// produce browser-ready WebAuthn options. A full authenticator exchange is
+/// covered by browser/e2e paths; these tests pin the API contract and the
+/// scoped-token restriction.
+#[tokio::test]
+async fn passkey_management_api_contract() {
+    let h = harness().await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+
+    let (st, _, _) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/register/start",
+        None,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/register/start",
+        Some(&admin),
+        Some(serde_json::json!({"name": "laptop"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "register start failed: {j}");
+    assert!(j
+        .pointer("/data/ceremony_id")
+        .and_then(|v| v.as_str())
+        .is_some());
+    assert!(j
+        .pointer("/data/options/publicKey/challenge")
+        .and_then(|v| v.as_str())
+        .is_some());
+    assert_eq!(
+        j.pointer("/data/options/publicKey/user/name")
+            .and_then(|v| v.as_str()),
+        Some("admin")
+    );
+
+    let (st, _, j) = call(&h.app, "GET", "/api/auth/passkeys", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK, "passkey list failed: {j}");
+    assert!(j
+        .pointer("/data/passkeys")
+        .and_then(|v| v.as_array())
+        .is_some());
+
+    let (st, _, _) = call(
+        &h.app,
+        "DELETE",
+        "/api/auth/passkeys/not-registered",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/login/start",
+        None,
+        Some(serde_json::json!({"name": "admin"})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "user without passkeys could start login"
+    );
+
+    // Scoped tokens cannot manage account authentication material.
+    let (_, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token",
+        Some(&admin),
+        Some(serde_json::json!({"ttl_minutes": 5, "services": ["svc_a"]})),
+    )
+    .await;
+    let scoped = j
+        .pointer("/data/token")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let (st, _, _) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/register/start",
+        Some(&scoped),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = call(&h.app, "GET", "/api/auth/passkeys", Some(&scoped), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+/// Full WebAuthn registration + login against a software passkey. This is
+/// intentionally not a browser mock: the credential signs real challenges and
+/// the server-side attestation/assertion verification is exercised end to end.
+#[tokio::test]
+async fn passkey_full_registration_and_login_flow() {
+    use webauthn_authenticator_rs::prelude::{
+        CreationChallengeResponse, RequestChallengeResponse, Url, WebauthnAuthenticator,
+    };
+    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+
+    let h = harness().await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    let origin = Url::parse("http://localhost:8080").unwrap();
+    let mut authenticator = SoftPasskey::new(true);
+
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/register/start",
+        Some(&admin),
+        Some(serde_json::json!({"name": "softpasskey"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "register start failed: {j}");
+    let ceremony_id = j
+        .pointer("/data/ceremony_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let creation: CreationChallengeResponse =
+        serde_json::from_value(j.pointer("/data/options").unwrap().clone()).unwrap();
+    let credential = authenticator
+        .do_registration(origin.clone(), creation)
+        .unwrap();
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/register/finish",
+        Some(&admin),
+        Some(serde_json::json!({
+            "ceremony_id": ceremony_id,
+            "credential": serde_json::to_value(credential).unwrap(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "register finish failed: {j}");
+    let passkeys = j
+        .pointer("/data/passkeys")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert_eq!(passkeys.len(), 1);
+    assert_eq!(
+        passkeys[0].pointer("/name").and_then(|v| v.as_str()),
+        Some("softpasskey")
+    );
+
+    // Registration ceremonies are single-use.
+    let (st, _, _) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/register/finish",
+        Some(&admin),
+        Some(serde_json::json!({"ceremony_id": ceremony_id, "credential": {}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // A fresh passkey assertion signs the server challenge and yields a
+    // normal session token.
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/login/start",
+        None,
+        Some(serde_json::json!({"name": "admin"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "login start failed: {j}");
+    let login_ceremony = j
+        .pointer("/data/ceremony_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let request: RequestChallengeResponse =
+        serde_json::from_value(j.pointer("/data/options").unwrap().clone()).unwrap();
+    let assertion = authenticator.do_authentication(origin, request).unwrap();
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/login/finish",
+        None,
+        Some(serde_json::json!({
+            "ceremony_id": login_ceremony,
+            "credential": serde_json::to_value(assertion).unwrap(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "passkey login failed: {j}");
+    let passkey_session = j
+        .pointer("/data/token")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        j.pointer("/data/name").and_then(|v| v.as_str()),
+        Some("admin")
+    );
+    let (st, _, j) = call(&h.app, "GET", "/api/auth/me", Some(&passkey_session), None).await;
+    assert_eq!(st, StatusCode::OK, "passkey session cannot call /me: {j}");
+
+    // The users.yaml representation round-trips the passkey (including its
+    // updated authenticator counter/backup metadata).
+    let users_path = h._dir.path().join("users.yaml");
+    let users_yaml = std::fs::read_to_string(&users_path).unwrap();
+    assert!(users_yaml.contains("passkeys"));
+    assert!(users_yaml.contains("softpasskey"));
+    let reloaded = users::UserStore::load(&users_path).unwrap();
+    assert_eq!(
+        reloaded
+            .list()
+            .await
+            .iter()
+            .find(|u| u.name == "admin")
+            .unwrap()
+            .passkeys
+            .len(),
+        1
+    );
+
+    // Removing the only passkey disables passkey login again.
+    let cred_id = passkeys[0].pointer("/id").and_then(|v| v.as_str()).unwrap();
+    let (st, _, j) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/auth/passkeys/{cred_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "passkey delete failed: {j}");
+    let (st, _, _) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/login/start",
+        None,
+        Some(serde_json::json!({"name": "admin"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
 /// A service-scoped token minted by an admin keeps `operator` (admin
 /// implies it) so compose actions/units work on the allowed services —
 /// but never `admin` itself.
@@ -2527,6 +3262,7 @@ async fn demoted_admin_loses_agent_admin() {
             browser_login: None,
             read_other_service_files: false,
             name: None,
+            public_key: None,
         })
         .await;
     assert!(v.is_ok(), "mint should still work (roles narrowed)");

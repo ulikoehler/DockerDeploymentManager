@@ -8,12 +8,12 @@ export default async function (h) {
   // run.mjs already logged in — clear the session to see the login form.
   await page.evaluate(() => { sessionStorage.clear(); localStorage.clear(); });
   await page.goto(`${url}/`, { waitUntil: 'networkidle0' });
-  await page.waitForSelector('ddm-app >>> input[name=name]', { timeout: 40000 });
-  await page.type('ddm-app >>> input[name=name]', user);
-  await page.type('ddm-app >>> input[name=password]', 'definitely-wrong-password');
-  await page.click('ddm-app >>> button');
+  await page.waitForSelector('ddm-login input[name=name]', { timeout: 40000 });
+  await page.type('ddm-login input[name=name]', user);
+  await page.type('ddm-login input[name=password]', 'definitely-wrong-password');
+  await page.click('ddm-login button');
   await sleep(2000);
-  // error renders inside ddm-login's shadow root — pierce it
+  // error renders in the document-level light-DOM login form
   const errTxt = await page.evaluate(() => {
     const deep = (sel, root = document) => {
       const h = root.querySelector(sel); if (h) return h;
@@ -22,7 +22,7 @@ export default async function (h) {
     };
     const login = deep('ddm-login');
     const errEl = deep('.error, .err, [class*=error]');
-    return ((login && login.shadowRoot ? login.shadowRoot.textContent : '') + ' ' + (errEl ? errEl.textContent : '') + ' ' + document.body.innerText).toLowerCase();
+    return ((login ? login.textContent : '') + ' ' + (errEl ? errEl.textContent : '') + ' ' + document.body.innerText).toLowerCase();
   });
   ctx.check('auth: invalid login shows error', /invalid|incorrect|failed|credentials|error/i.test(errTxt), errTxt.slice(0, 80));
   const noToken = await page.evaluate(() => !sessionStorage.getItem('ddm_token'));

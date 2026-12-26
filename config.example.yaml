@@ -73,6 +73,14 @@ security:
                                 # "unrestricted" to allow host-networked /
                                 # privileged services like Traefik.
   unit_edit_requires: admin
+  # Passkeys / WebAuthn. Defaults work on http://localhost:8080; production
+  # deployments should pin the stable relying-party id and HTTPS origin.
+  # webauthn:
+  #   rp_id: ddm.example.com
+  #   rp_name: DDM
+  #   origins: ["https://ddm.example.com"]
+  #   allow_subdomains: false
+  #   allow_any_port: false
   policies:
     strict:
       deny_privileged: true

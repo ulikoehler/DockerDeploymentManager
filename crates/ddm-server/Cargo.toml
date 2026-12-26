@@ -22,10 +22,9 @@ notify = "6.1"
 futures = "0.3"
 bytes = "1"
 anyhow = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v5"] }
 regex = "1"
 globset = "0.4"
-num_cpus = "1.17"
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
 base64 = "0.22"
@@ -48,7 +47,10 @@ mime_guess = "2"
 tar = "0.4"
 flate2 = "1.1"
 tempfile = "3"
+webauthn-rs = { version = "0.6.3", default-features = false }
+ed25519-dalek = "2"
 
 [dev-dependencies]
 tokio-tungstenite = "0.24"
 tower = "0.5"
+webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }

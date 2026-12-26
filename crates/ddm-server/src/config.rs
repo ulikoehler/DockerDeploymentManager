@@ -549,6 +549,32 @@ pub struct SecurityConfig {
     /// host repository (e.g. an etckeeper /etc) into a service dir.
     #[serde(default)]
     pub allow_local_git_clone: bool,
+    /// WebAuthn/passkey relying-party configuration. Production deployments
+    /// should set this explicitly: passkeys are bound to the relying-party id
+    /// and the browser-visible HTTPS origin.
+    #[serde(default)]
+    pub webauthn: WebauthnConfig,
+}
+
+/// WebAuthn/passkey relying-party configuration. `rp_id` is stable credential
+/// scope (normally the bare host name, e.g. `ddm.example.com`); `origins` are
+/// the exact browser origins allowed to complete ceremonies. Without explicit
+/// configuration DDM falls back to localhost for development.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WebauthnConfig {
+    #[serde(default)]
+    pub rp_id: Option<String>,
+    #[serde(default)]
+    pub rp_name: Option<String>,
+    #[serde(default)]
+    pub origins: Vec<String>,
+    /// Allow subdomains of the configured origins (normally off).
+    #[serde(default)]
+    pub allow_subdomains: bool,
+    /// Ignore ports when comparing origins. Useful behind dev proxies, but
+    /// keep off when multiple services share a host.
+    #[serde(default)]
+    pub allow_any_port: bool,
 }
 
 fn default_policy_name() -> String {
@@ -581,6 +607,7 @@ impl Default for SecurityConfig {
             agent_peer_uid: None,
             pepper_file: None,
             allow_local_git_clone: false,
+            webauthn: WebauthnConfig::default(),
         }
     }
 }
@@ -1571,6 +1598,38 @@ pub fn validate_config(cfg: &AppConfig) -> Result<()> {
             cfg.security.default_policy
         );
     }
+    // WebAuthn values shape browser security boundaries. Reject malformed
+    // input at config load time rather than failing ceremonies later with an
+    // opaque authenticator error.
+    if let Some(rp_id) = &cfg.security.webauthn.rp_id {
+        let bad = rp_id.trim() != rp_id
+            || rp_id.is_empty()
+            || rp_id.chars().any(char::is_whitespace)
+            || rp_id.contains(['/', ':', '@', '?', '#']);
+        if bad {
+            anyhow::bail!(
+                "security.webauthn.rp_id must be a bare host name (no scheme, port or path)"
+            );
+        }
+    }
+    for origin in &cfg.security.webauthn.origins {
+        let url = webauthn_rs::prelude::Url::parse(origin)
+            .map_err(|_| anyhow::anyhow!("invalid security.webauthn origin '{origin}'"))?;
+        let host = url.host_str().unwrap_or_default();
+        let local_http = matches!(host, "localhost" | "127.0.0.1" | "::1")
+            || host.strip_suffix(".localhost").is_some();
+        let valid_scheme = url.scheme() == "https" || (url.scheme() == "http" && local_http);
+        let bare_origin = (url.path().is_empty() || url.path() == "/")
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none();
+        if !valid_scheme || url.host_str().is_none() || !bare_origin {
+            anyhow::bail!(
+                "security.webauthn origin '{origin}' must be a bare HTTPS origin (HTTP is localhost-only)"
+            );
+        }
+    }
     let ids: Vec<&str> = cfg.monitoring.notifiers.iter().map(|n| n.id()).collect();
     let mut seen = std::collections::HashSet::new();
     for id in &ids {
@@ -1972,6 +2031,7 @@ mod tests {
                 deny_cap_add: false,
                 deny_sysctls: false,
             },
+            passkeys: vec![],
         };
         assert!(crate::api::services::effective_policy_for_user(&cfg, &user).is_none());
         // same user with default restrictions → enforced policy exists
@@ -2221,5 +2281,37 @@ mod runtime_tests {
         let mut bad = cfg.clone();
         bad.runtime.users[1].socket = Some("relative.sock".into());
         assert!(validate_config(&bad).is_err());
+    }
+
+    #[test]
+    fn webauthn_config_validation() {
+        let mut cfg = AppConfig::default();
+        cfg.security.webauthn.rp_id = Some("ddm.example.com".into());
+        cfg.security.webauthn.origins = vec!["https://ddm.example.com".into()];
+        assert!(validate_config(&cfg).is_ok());
+
+        for bad_rp in [
+            "https://ddm.example.com",
+            "ddm.example.com:443",
+            " ddm.example.com",
+        ] {
+            let mut bad = cfg.clone();
+            bad.security.webauthn.rp_id = Some(bad_rp.into());
+            assert!(validate_config(&bad).is_err(), "{bad_rp} accepted");
+        }
+        let mut local = cfg.clone();
+        local.security.webauthn.origins = vec!["http://localhost:8080".into()];
+        assert!(validate_config(&local).is_ok());
+        for bad_origin in [
+            "not-a-url",
+            "ftp://ddm.example.com",
+            "http://ddm.example.com",
+            "https://ddm.example.com/path",
+            "https://user@ddm.example.com",
+        ] {
+            let mut bad = cfg.clone();
+            bad.security.webauthn.origins = vec![bad_origin.into()];
+            assert!(validate_config(&bad).is_err(), "{bad_origin} accepted");
+        }
     }
 }

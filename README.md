@@ -59,10 +59,14 @@ optionally `restic` for backups.
 - **Git support** — discover repos inside a service dir, clone (into the
   dir or a subdirectory, optional branch), pull/fetch, switch branch,
   status, and log — output streams over the execution WebSocket.
-- **Users & permissions** — argon2-hashed users in `users.yaml`; roles
-  (`admin`/`operator`/`viewer`), ordered `exact`/`glob`/`regex` access rules,
-  per-user feature flags and compose policies. Manageable via API, web UI,
-  and an offline in-container CLI (`ddm-server user …`).
+- **Users & permissions** — argon2-hashed users in `users.yaml` with
+  optional WebAuthn passkeys; roles (`admin`/`operator`/`viewer`), ordered
+  `exact`/`glob`/`regex` access rules, per-user feature flags and compose
+  policies. Manageable via API, web UI, and an offline in-container CLI
+  (`ddm-server user …`).
+- **Agent tokens** — scoped, time-limited bearer tokens for MCP/REST
+  automation; alternatively Ed25519 public-key-bound grants that hand out no
+  reusable secret and are activated by one-time challenge signatures.
 - **GitOps** — mirror a git repo into the service root/config dir via
   webhook (HMAC/GitLab-token verified) or interval pull; optional opt-in
   push-back of local changes.

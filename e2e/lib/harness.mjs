@@ -135,10 +135,10 @@ export async function launch() {
     },
     async login(user = CONFIG.user, pass = CONFIG.pass) {
       await page.goto(`${CONFIG.url}/`, { waitUntil: 'networkidle0' });
-      await page.waitForSelector('ddm-app >>> input[name=name]', { timeout: 40000 });
-      await page.type('ddm-app >>> input[name=name]', user);
-      await page.type('ddm-app >>> input[name=password]', pass);
-      await page.click('ddm-app >>> button');
+      await page.waitForSelector('ddm-login input[name=name]', { timeout: 40000 });
+      await page.type('ddm-login input[name=name]', user);
+      await page.type('ddm-login input[name=password]', pass);
+      await page.click('ddm-login button');
       await page.waitForFunction(() => sessionStorage.getItem('ddm_token'), { timeout: 20000 });
       await sleep(1400);
     },
