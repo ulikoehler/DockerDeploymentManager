@@ -624,12 +624,56 @@ fn openssh_ecdsa_public_key(kind: &str, curve: &str, sec1_point: &[u8]) -> Strin
     )
 }
 
+fn openssh_sk_ed25519_public_key(key: &ed25519_dalek::VerifyingKey, application: &[u8]) -> String {
+    use base64::Engine;
+    let mut wire = ssh_string(b"sk-ssh-ed25519@openssh.com");
+    wire.extend_from_slice(&ssh_string(&key.to_bytes()));
+    wire.extend_from_slice(&ssh_string(application));
+    format!(
+        "sk-ssh-ed25519@openssh.com {} ddm-test",
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    )
+}
+
+fn openssh_sk_ecdsa_public_key(
+    kind: &str,
+    curve: &str,
+    sec1_point: &[u8],
+    application: &[u8],
+) -> String {
+    use base64::Engine;
+    let mut wire = ssh_string(kind.as_bytes());
+    wire.extend_from_slice(&ssh_string(curve.as_bytes()));
+    wire.extend_from_slice(&ssh_string(sec1_point));
+    wire.extend_from_slice(&ssh_string(application));
+    format!(
+        "{} {} ddm-test",
+        kind,
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    )
+}
+
 enum TestTokenKey {
     Ed25519(ed25519_dalek::SigningKey),
-    Rsa { key: rsa::PrivateKey, sha512: bool },
+    Rsa {
+        key: rsa::PrivateKey,
+        sha512: bool,
+    },
     EcdsaP256(p256::ecdsa::SigningKey),
     EcdsaP384(p384::ecdsa::SigningKey),
     EcdsaP521(p521::ecdsa::SigningKey),
+    SkEd25519 {
+        key: ed25519_dalek::SigningKey,
+        application: Vec<u8>,
+    },
+    SkEcdsaP256 {
+        key: p256::ecdsa::SigningKey,
+        application: Vec<u8>,
+    },
+    SkEcdsaP384 {
+        key: p384::ecdsa::SigningKey,
+        application: Vec<u8>,
+    },
 }
 
 impl TestTokenKey {
@@ -651,6 +695,21 @@ impl TestTokenKey {
                 "ecdsa-sha2-nistp521",
                 "nistp521",
                 key.verifying_key().to_sec1_point(false).as_bytes(),
+            ),
+            Self::SkEd25519 { key, application } => {
+                openssh_sk_ed25519_public_key(&key.verifying_key(), application)
+            }
+            Self::SkEcdsaP256 { key, application } => openssh_sk_ecdsa_public_key(
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                "nistp256",
+                key.verifying_key().to_sec1_point(false).as_bytes(),
+                application,
+            ),
+            Self::SkEcdsaP384 { key, application } => openssh_sk_ecdsa_public_key(
+                "sk-ecdsa-sha2-nistp384@openssh.com",
+                "nistp384",
+                key.verifying_key().to_sec1_point(false).as_bytes(),
+                application,
             ),
         }
     }
@@ -691,6 +750,64 @@ impl TestTokenKey {
                 use p521::ecdsa::signature::Signer;
                 let sig: p521::ecdsa::Signature = key.sign(message);
                 b64(sig.to_der().as_ref())
+            }
+            Self::SkEd25519 { key, application } => {
+                use ed25519_dalek::Signer;
+                let flags = 0x05u8;
+                let counter = 42u32;
+                let signed = crate::agent::core::token_sk_signing_message(
+                    application,
+                    flags,
+                    counter,
+                    message,
+                );
+                let mut wire = ssh_string(b"sk-ssh-ed25519@openssh.com");
+                wire.extend_from_slice(&ssh_string(&key.sign(&signed).to_bytes()));
+                wire.push(flags);
+                wire.extend_from_slice(&counter.to_be_bytes());
+                b64(&wire)
+            }
+            Self::SkEcdsaP256 { key, application } => {
+                use p256::ecdsa::signature::Signer;
+                let flags = 0x05u8;
+                let counter = 42u32;
+                let signed = crate::agent::core::token_sk_signing_message(
+                    application,
+                    flags,
+                    counter,
+                    message,
+                );
+                let sig: p256::ecdsa::Signature = key.sign(&signed);
+                let (r, s) = sig.split_bytes();
+                let mut material = Vec::new();
+                append_ssh_mpint(&mut material, &r);
+                append_ssh_mpint(&mut material, &s);
+                let mut wire = ssh_string(b"sk-ecdsa-sha2-nistp256@openssh.com");
+                wire.extend_from_slice(&ssh_string(&material));
+                wire.push(flags);
+                wire.extend_from_slice(&counter.to_be_bytes());
+                b64(&wire)
+            }
+            Self::SkEcdsaP384 { key, application } => {
+                use p384::ecdsa::signature::Signer;
+                let flags = 0x05u8;
+                let counter = 42u32;
+                let signed = crate::agent::core::token_sk_signing_message(
+                    application,
+                    flags,
+                    counter,
+                    message,
+                );
+                let sig: p384::ecdsa::Signature = key.sign(&signed);
+                let (r, s) = sig.split_bytes();
+                let mut material = Vec::new();
+                append_ssh_mpint(&mut material, &r);
+                append_ssh_mpint(&mut material, &s);
+                let mut wire = ssh_string(b"sk-ecdsa-sha2-nistp384@openssh.com");
+                wire.extend_from_slice(&ssh_string(&material));
+                wire.push(flags);
+                wire.extend_from_slice(&counter.to_be_bytes());
+                b64(&wire)
             }
         }
     }
@@ -974,6 +1091,27 @@ async fn key_bound_token_supports_rsa_and_ecdsa_key_types() {
             "ecdsa-sha2-nistp521",
             TestTokenKey::EcdsaP521(p521::ecdsa::SigningKey::generate_from_rng(&mut rng)),
         ),
+        (
+            "sk-ssh-ed25519@openssh.com",
+            TestTokenKey::SkEd25519 {
+                key: ed25519_dalek::SigningKey::from_bytes(&seed),
+                application: b"ssh:".to_vec(),
+            },
+        ),
+        (
+            "sk-ecdsa-sha2-nistp256@openssh.com",
+            TestTokenKey::SkEcdsaP256 {
+                key: p256::ecdsa::SigningKey::generate_from_rng(&mut rng),
+                application: b"ssh:".to_vec(),
+            },
+        ),
+        (
+            "sk-ecdsa-sha2-nistp384@openssh.com",
+            TestTokenKey::SkEcdsaP384 {
+                key: p384::ecdsa::SigningKey::generate_from_rng(&mut rng),
+                application: b"ssh:".to_vec(),
+            },
+        ),
     ];
 
     let weak_rsa = openssh_rsa_public_key(&rsa1024.to_public_key());
@@ -1057,6 +1195,58 @@ async fn key_bound_token_supports_rsa_and_ecdsa_key_types() {
         let (st, _, j) = call(&h.app, "GET", "/api/services", Some(&activated), None).await;
         assert_eq!(st, StatusCode::OK, "{name} credential rejected: {j}");
         assert_eq!(service_names(&j), vec!["svc_a"], "{name} lost its scope");
+
+        if name.starts_with("sk-") {
+            // The authenticator flags/counter are part of FIDO's signed input.
+            // Accepting the same signature after altering them would mean the
+            // server is merely verifying the inner key signature over the
+            // wrong byte string.
+            let (st, _, j) = call(
+                &h.app,
+                "POST",
+                "/api/auth/token-key/challenge",
+                None,
+                Some(serde_json::json!({"token_id": token_id})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{name} second challenge failed: {j}");
+            let challenge_id = j
+                .pointer("/data/challenge_id")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string();
+            let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(
+                    j.pointer("/data/challenge")
+                        .and_then(|v| v.as_str())
+                        .unwrap(),
+                )
+                .unwrap();
+            let message = crate::agent::core::token_key_signing_message(&challenge);
+            let signature = key.sign(&message);
+            let mut wire = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(signature)
+                .unwrap();
+            let last = wire.len() - 1;
+            wire[last] ^= 1;
+            let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(wire);
+            let (st, _, j) = call(
+                &h.app,
+                "POST",
+                "/api/auth/token-key/login",
+                None,
+                Some(serde_json::json!({
+                    "challenge_id": challenge_id,
+                    "signature": tampered,
+                })),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "{name} accepted a tampered FIDO counter: {j}"
+            );
+        }
     }
 }
 

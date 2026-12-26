@@ -221,8 +221,11 @@ the login that produced it.
    narrow the role set further.
    Tokens may also be **public-key bound** by passing a supported OpenSSH
    `public_key` at mint time: `ssh-ed25519`, RSA
-   (`ssh-rsa`, minimum 2048 bits, SHA-256/SHA-512 PKCS#1 v1.5 signatures), or
-   ECDSA (`ecdsa-sha2-nistp256`/`nistp384`/`nistp521`). In that mode DDM stores
+   (`ssh-rsa`, minimum 2048 bits, SHA-256/SHA-512 PKCS#1 v1.5 signatures),
+   ECDSA (`ecdsa-sha2-nistp256`/`nistp384`/`nistp521`), or FIDO/U2F
+   security keys (`sk-ssh-ed25519@openssh.com`,
+   `sk-ecdsa-sha2-nistp256@openssh.com`,
+   `sk-ecdsa-sha2-nistp384@openssh.com`). In that mode DDM stores
    only the public key and returns no reusable symmetric bearer secret.
    Possession of the token id alone is insufficient: activation requires
    signing a random, single-use, 120-second challenge with the matching private
@@ -230,7 +233,12 @@ the login that produced it.
    (`b"ddm/token-key-login/v1\0" + challenge`) so a malicious or compromised
    service cannot repurpose it as a raw signature over attacker-chosen bytes.
    Signature transport is algorithm-native: raw 64-byte Ed25519, raw RSA
-   PKCS#1 v1.5 output, or ASN.1 DER ECDSA. A valid signature mints a child
+   PKCS#1 v1.5 output, or ASN.1 DER ECDSA. Security keys use the OpenSSH
+   `sk-*` signature blob (inner signature plus the authenticator flags byte
+   and signature counter) and are verified over the FIDO-signed payload
+   `SHA256(application) || flags || counter || SHA256(challenge message)` —
+   the same construction OpenSSH uses, so the hardware's user-presence and
+   user-verification semantics carry over. A valid signature mints a child
    credential capped at one hour (and at the original
    grant expiry), carrying exactly the stored scope intersected with the
    user's fresh roles. Revoking the grant immediately invalidates credentials

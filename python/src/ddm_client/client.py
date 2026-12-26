@@ -15,6 +15,7 @@ import json
 import os
 import socket
 import struct
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
@@ -73,7 +74,9 @@ def _openssh_public_blob(key_bytes: bytes) -> bytes | None:
     if kind not in {
         "ssh-ed25519", "ssh-rsa", "rsa-sha2-256", "rsa-sha2-512",
         "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
-        "ecdsa-sha2-nistp521",
+        "ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+        "sk-ecdsa-sha2-nistp384@openssh.com",
     }:
         return None
     try:
@@ -99,10 +102,15 @@ def _agent_wire_signature_to_ddm(key_blob: bytes, wire: bytes) -> bytes:
         key_alg, pos = _read_ssh_string(key_blob, 0)
         alg_raw, pos = _read_ssh_string(wire, 0)
         blob, pos = _read_ssh_string(wire, pos)
-        if pos != len(wire):
-            raise ValueError("trailing data")
         key_type = key_alg.decode()
         alg = alg_raw.decode()
+        if key_type.startswith("sk-"):
+            # Security-key signatures append flags and a uint32 counter after
+            # the inner signature object.
+            if len(wire) - pos != 5:
+                raise ValueError("malformed security-key signature trailer")
+        elif pos != len(wire):
+            raise ValueError("trailing data")
     except (ValueError, UnicodeDecodeError, DdmError) as e:
         raise DdmError(0, "malformed ssh-agent signature") from e
 
@@ -131,6 +139,12 @@ def _agent_wire_signature_to_ddm(key_blob: bytes, wire: bytes) -> bytes:
                 int.from_bytes(r_raw, "big"), int.from_bytes(s_raw, "big"))
         except (ValueError, DdmError) as e:
             raise DdmError(0, "malformed ECDSA ssh-agent signature") from e
+    if key_type.startswith("sk-"):
+        # FIDO security-key signatures need the authenticator flags and
+        # signature counter in addition to the inner signature. Keep the
+        # OpenSSH security-key signature object intact; the server parses and
+        # verifies those fields cryptographically.
+        return wire
     raise DdmError(0, f"unsupported ssh-agent key type {key_type}")
 
 
@@ -185,6 +199,441 @@ def _sign_with_ssh_agent(public_key_path: str, message: bytes) -> bytes:
             return _agent_wire_signature_to_ddm(found, wire)
     except OSError as e:
         raise DdmError(0, f"cannot use ssh-agent: {e}") from e
+
+
+
+_FIDO_USER_PRESENCE_REQUIRED = 0x01
+_FIDO_USER_VERIFICATION_REQUIRED = 0x04
+_SK_PRIVATE_KEY_TYPES = {
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "sk-ecdsa-sha2-nistp384@openssh.com",
+}
+_OPENSSH_PRIVATE_START = b"-----BEGIN OPENSSH PRIVATE KEY-----"
+_OPENSSH_PRIVATE_END = b"-----END OPENSSH PRIVATE KEY-----"
+_OPENSSH_PRIVATE_MAGIC = b"openssh-key-v1\0"
+
+
+@dataclass(frozen=True)
+class OpenSshSkPrivateKey:
+    key_type: str
+    application: str
+    flags: int
+    key_handle: bytes
+
+
+def _read_ssh_u32(buf: bytes, pos: int) -> tuple[int, int]:
+    if len(buf) - pos < 4:
+        raise DdmError(0, "truncated OpenSSH private key")
+    return struct.unpack(">I", buf[pos:pos + 4])[0], pos + 4
+
+
+def _openssh_private_wire(data: bytes) -> bytes | None:
+    start = data.find(_OPENSSH_PRIVATE_START)
+    if start < 0:
+        return None
+    start += len(_OPENSSH_PRIVATE_START)
+    end = data.find(_OPENSSH_PRIVATE_END, start)
+    if end < 0:
+        raise DdmError(0, "truncated OpenSSH private key PEM")
+    try:
+        wire = base64.b64decode(data[start:end])
+    except Exception as e:
+        raise DdmError(0, "invalid OpenSSH private key base64") from e
+    if not wire.startswith(_OPENSSH_PRIVATE_MAGIC):
+        raise DdmError(0, "invalid OpenSSH private key magic")
+    return wire[len(_OPENSSH_PRIVATE_MAGIC):]
+
+
+def _decrypt_openssh_private_block(
+        ciphername: bytes, kdfname: bytes, kdfoptions: bytes,
+        encrypted: bytes, trailing: bytes,
+        password: str | bytes | None) -> bytes:
+    if ciphername == b"none" and kdfname == b"none":
+        if password:
+            raise DdmError(
+                0, "token key password was given but the key is not encrypted")
+        if trailing:
+            raise DdmError(0, "trailing data in OpenSSH private key")
+        return encrypted
+    if password is None or password == b"" or password == "":
+        raise DdmError(0, "FIDO OpenSSH key is encrypted; provide --token-key-password")
+    if kdfname != b"bcrypt":
+        raise DdmError(0, f"unsupported OpenSSH private key KDF {kdfname!r}")
+    try:
+        from bcrypt import kdf as bcrypt_kdf
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except ImportError as e:  # pragma: no cover - dependencies are declared
+        raise DdmError(0, "bcrypt and cryptography are required for encrypted OpenSSH keys") from e
+
+    ciphers = {
+        b"aes256-ctr": (32, 16, 16, "ctr", 0),
+        b"aes256-cbc": (32, 16, 16, "cbc", 0),
+        b"aes256-gcm@openssh.com": (32, 12, 16, "gcm", 16),
+    }
+    if ciphername not in ciphers:
+        raise DdmError(0, f"unsupported OpenSSH private key cipher {ciphername!r}")
+    key_len, iv_len, block_len, mode_name, tag_len = ciphers[ciphername]
+    try:
+        salt, pos = _read_ssh_string(kdfoptions, 0)
+        rounds, pos = _read_ssh_u32(kdfoptions, pos)
+        if pos != len(kdfoptions):
+            raise ValueError("trailing KDF data")
+    except (DdmError, ValueError) as e:
+        raise DdmError(0, "malformed OpenSSH bcrypt KDF options") from e
+    # OpenSSH's default is 16 rounds. Bound attacker-supplied values so a
+    # malformed local key file cannot turn passphrase entry into a local DoS.
+    if rounds < 1 or rounds > 1024:
+        raise DdmError(0, "unsupported OpenSSH bcrypt KDF round count")
+    if len(encrypted) % block_len:
+        raise DdmError(0, "corrupt encrypted OpenSSH private key length")
+
+    pw = password.encode() if isinstance(password, str) else password
+    try:
+        seed = bcrypt_kdf(pw, salt, key_len + iv_len, rounds, True)
+    except ValueError as e:
+        raise DdmError(0, "invalid OpenSSH bcrypt KDF parameters") from e
+    key, iv = seed[:key_len], seed[key_len:]
+    if mode_name == "ctr":
+        mode = modes.CTR(iv)
+    elif mode_name == "cbc":
+        mode = modes.CBC(iv)
+    else:
+        mode = modes.GCM(iv)
+    decryptor = Cipher(algorithms.AES(key), mode).decryptor()
+    try:
+        plain = decryptor.update(encrypted)
+        if mode_name == "gcm":
+            if len(trailing) != tag_len:
+                raise ValueError("invalid GCM tag length")
+            decryptor.finalize_with_tag(trailing)
+        else:
+            if trailing:
+                raise ValueError("trailing data")
+            decryptor.finalize()
+    except ValueError as e:
+        raise DdmError(0, "cannot decrypt OpenSSH private key; wrong password?") from e
+    return plain
+
+
+def _parse_openssh_sk_private_key(
+        data: bytes, password: str | bytes | None = None
+) -> OpenSshSkPrivateKey | None:
+    """Extract FIDO metadata from an OpenSSH security-key private file.
+
+    Security-key files do not contain the private signing key. They contain
+    the credential/key handle, relying-party application string, and the
+    OpenSSH generation flags needed to invoke the authenticator.
+    """
+    wire = _openssh_private_wire(data)
+    if wire is None:
+        return None
+    try:
+        ciphername, pos = _read_ssh_string(wire, 0)
+        kdfname, pos = _read_ssh_string(wire, pos)
+        kdfoptions, pos = _read_ssh_string(wire, pos)
+        nkeys, pos = _read_ssh_u32(wire, pos)
+        if nkeys != 1:
+            raise ValueError("only one key supported")
+        public_blob, pos = _read_ssh_string(wire, pos)
+        public_alg, public_pos = _read_ssh_string(public_blob, 0)
+        key_type = public_alg.decode("utf-8")
+        if key_type not in _SK_PRIVATE_KEY_TYPES:
+            return None
+        encrypted, pos = _read_ssh_string(wire, pos)
+        plain = _decrypt_openssh_private_block(
+            ciphername, kdfname, kdfoptions, encrypted, wire[pos:], password)
+
+        ppos = 0
+        ck1, ppos = _read_ssh_u32(plain, ppos)
+        ck2, ppos = _read_ssh_u32(plain, ppos)
+        if ck1 != ck2:
+            raise ValueError("bad checksum")
+        private_type_raw, ppos = _read_ssh_string(plain, ppos)
+        private_type = private_type_raw.decode("utf-8")
+        if private_type != key_type:
+            raise ValueError("public/private key type mismatch")
+
+        if key_type == "sk-ssh-ed25519@openssh.com":
+            public_key, ppos = _read_ssh_string(plain, ppos)
+            if len(public_key) != 32:
+                raise ValueError("bad Ed25519 public key length")
+        else:
+            curve, ppos = _read_ssh_string(plain, ppos)
+            point, ppos = _read_ssh_string(plain, ppos)
+            expected_curve = (b"nistp256" if key_type.endswith("nistp256@openssh.com")
+                              else b"nistp384")
+            if curve != expected_curve or not point:
+                raise ValueError("bad ECDSA security-key public fields")
+
+        application_raw, ppos = _read_ssh_string(plain, ppos)
+        if ppos >= len(plain):
+            raise ValueError("missing security-key flags")
+        flags = plain[ppos]
+        ppos += 1
+        key_handle, ppos = _read_ssh_string(plain, ppos)
+        _reserved, ppos = _read_ssh_string(plain, ppos)
+        _comment, ppos = _read_ssh_string(plain, ppos)
+        padding = plain[ppos:]
+        if padding != bytes(range(1, len(padding) + 1)):
+            raise ValueError("bad padding")
+        if not key_handle:
+            raise ValueError("empty FIDO key handle")
+        application = application_raw.decode("utf-8")
+        if not application or "\0" in application:
+            raise ValueError("invalid FIDO application string")
+        return OpenSshSkPrivateKey(key_type, application, flags, key_handle)
+    except DdmError:
+        raise
+    except (UnicodeDecodeError, ValueError) as e:
+        raise DdmError(0, f"cannot parse OpenSSH FIDO private key: {e}") from e
+
+
+def _ssh_mpint_int(value: int) -> bytes:
+    if value <= 0:
+        raise DdmError(0, "invalid ECDSA signature scalar")
+    raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+    if raw[0] & 0x80:
+        raw = b"\0" + raw
+    return _ssh_string(raw)
+
+
+def _fido_wire_signature(
+        key_type: str, signature: bytes, flags: int, counter: int) -> bytes:
+    if key_type == "sk-ssh-ed25519@openssh.com":
+        if len(signature) != 64:
+            raise DdmError(0, "FIDO authenticator returned a malformed Ed25519 signature")
+        material = signature
+    else:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.utils import (
+                decode_dss_signature,
+            )
+            r, sig_s = decode_dss_signature(signature)
+        except ValueError as e:
+            raise DdmError(0, "FIDO authenticator returned a malformed ECDSA signature") from e
+        material = _ssh_mpint_int(r) + _ssh_mpint_int(sig_s)
+    return (_ssh_string(key_type.encode()) + _ssh_string(material)
+            + bytes([flags]) + struct.pack(">I", counter))
+
+
+def _fido_touch_callback():
+    prompted = False
+
+    def callback(status):
+        nonlocal prompted
+        try:
+            from fido2.ctap import STATUS
+            upneeded = STATUS.UPNEEDED
+        except ImportError:  # pragma: no cover
+            upneeded = 2
+        if status == upneeded and not prompted:
+            print("Touch your FIDO security key…", file=sys.stderr)
+            prompted = True
+
+    return callback
+
+
+def _fido_probe_device(device: Any, key: OpenSshSkPrivateKey) -> bool:
+    allow = [{"type": "public-key", "id": key.key_handle}]
+    try:
+        from fido2.ctap2 import Ctap2
+        from fido2.ctap import CtapError
+        try:
+            ctap2 = Ctap2(device)
+        except Exception:
+            raise ValueError("not CTAP2")
+        try:
+            ctap2.get_assertion(
+                key.application, b"\0" * 32, allow, options={"up": False})
+            return True
+        except CtapError as e:
+            if e.code == CtapError.ERR.NO_CREDENTIALS:
+                return False
+            # UV/credProtect policy errors prove that the credential was
+            # considered before the operation was rejected.
+            return e.code in {
+                CtapError.ERR.PUAT_REQUIRED, CtapError.ERR.PIN_NOT_SET,
+                CtapError.ERR.PIN_INVALID, CtapError.ERR.PIN_AUTH_INVALID,
+            }
+    except Exception:
+        if key_type_is_ctap2_only(key.key_type):
+            return False
+        try:
+            from fido2.ctap1 import APDU, ApduError, Ctap1
+            Ctap1(device).authenticate(
+                b"\0" * 32, hashlib.sha256(key.application.encode()).digest(),
+                key.key_handle, check_only=True)
+            return True
+        except ApduError as e:
+            return e.code == APDU.USE_NOT_SATISFIED
+        except Exception:
+            return False
+
+
+def key_type_is_ctap2_only(key_type: str) -> bool:
+    return key_type != "sk-ecdsa-sha2-nistp256@openssh.com"
+
+
+def _fido_select_device(devices: list[Any], key: OpenSshSkPrivateKey) -> Any:
+    if len(devices) == 1:
+        return devices[0]
+    matches = [dev for dev in devices if _fido_probe_device(dev, key)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise DdmError(
+            0,
+            "no attached FIDO authenticator contains the OpenSSH credential; "
+            "use --fido-device if several authenticators are attached",
+        )
+    raise DdmError(0, "multiple FIDO authenticators match the credential")
+
+
+def _sign_with_fido_ctap1(device: Any, key: OpenSshSkPrivateKey,
+                          message: bytes) -> bytes:
+    if key_type_is_ctap2_only(key.key_type):
+        raise DdmError(0, "this FIDO key type requires a CTAP2 authenticator")
+    if not key.flags & _FIDO_USER_PRESENCE_REQUIRED:
+        raise DdmError(
+            0,
+            "CTAP1/U2F authenticators cannot make signatures without user presence",
+        )
+    if key.flags & _FIDO_USER_VERIFICATION_REQUIRED:
+        raise DdmError(0, "CTAP1/U2F authenticators cannot perform user verification")
+    from fido2.ctap1 import APDU, ApduError, Ctap1
+
+    ctap1 = Ctap1(device)
+    app_param = hashlib.sha256(key.application.encode()).digest()
+    client_param = hashlib.sha256(message).digest()
+    deadline = time.monotonic() + 60
+    prompted = False
+    while time.monotonic() < deadline:
+        try:
+            result = ctap1.authenticate(
+                client_param, app_param, key.key_handle)
+            return _fido_wire_signature(
+                key.key_type, result.signature, result.user_presence, result.counter)
+        except ApduError as e:
+            if e.code != APDU.USE_NOT_SATISFIED:
+                raise DdmError(0, "FIDO authenticator rejected the credential") from e
+            if not prompted:
+                print("Touch your FIDO security key…", file=sys.stderr)
+                prompted = True
+            time.sleep(0.25)
+    raise DdmError(0, "timed out waiting for the FIDO security key")
+
+
+def _fido_uv_auth(ctap2: Any, key: OpenSshSkPrivateKey,
+                  client_data_hash: bytes, pin: str | None) -> tuple[bytes | None, int | None, bool]:
+    """Return pin_uv_param, pin_uv_protocol and whether internal UV is used."""
+    if pin is not None:
+        if not ctap2.info.options.get("clientPin"):
+            raise DdmError(0, "FIDO authenticator has no client PIN configured")
+        from fido2.ctap2.pin import ClientPin
+        client_pin = ClientPin(ctap2)
+        token = client_pin.get_pin_token(
+            pin, ClientPin.PERMISSION.GET_ASSERTION, key.application)
+        return (client_pin.protocol.authenticate(token, client_data_hash),
+                client_pin.protocol.VERSION, False)
+    if key.flags & _FIDO_USER_VERIFICATION_REQUIRED:
+        if ctap2.info.options.get("uv"):
+            return None, None, True
+        raise DdmError(
+            0,
+            "this FIDO credential requires user verification; use "
+            "--fido-pin prompt or configure authenticator user verification",
+        )
+    return None, None, False
+
+
+class _NotCtap2Device(Exception):
+    pass
+
+
+def _sign_with_fido_ctap2(device: Any, key: OpenSshSkPrivateKey,
+                          message: bytes, pin: str | None = None) -> bytes:
+    from fido2.ctap import CtapError
+    from fido2.ctap2 import Ctap2
+
+    try:
+        ctap2 = Ctap2(device)
+    except Exception as e:
+        raise _NotCtap2Device() from e
+    client_data_hash = hashlib.sha256(message).digest()
+    allow = [{"type": "public-key", "id": key.key_handle}]
+    options = {"up": bool(key.flags & _FIDO_USER_PRESENCE_REQUIRED)}
+    pin_uv_param, pin_uv_protocol, internal_uv = _fido_uv_auth(
+        ctap2, key, client_data_hash, pin)
+    if internal_uv:
+        options["uv"] = True
+
+    try:
+        assertion = ctap2.get_assertion(
+            key.application, client_data_hash, allow, options=options,
+            pin_uv_param=pin_uv_param, pin_uv_protocol=pin_uv_protocol,
+            on_keepalive=_fido_touch_callback())
+    except CtapError as e:
+        if (e.code == CtapError.ERR.PUAT_REQUIRED and pin is None
+                and not internal_uv):
+            if ctap2.info.options.get("uv"):
+                options["uv"] = True
+                assertion = ctap2.get_assertion(
+                    key.application, client_data_hash, allow, options=options,
+                    on_keepalive=_fido_touch_callback())
+            else:
+                raise DdmError(
+                    0,
+                    "the FIDO authenticator requires a PIN for this credential; "
+                    "use --fido-pin prompt",
+                ) from e
+        elif e.code == CtapError.ERR.NO_CREDENTIALS:
+            raise DdmError(0, "the selected FIDO authenticator does not contain this credential") from e
+        else:
+            raise DdmError(0, f"FIDO signing failed: {e}") from e
+
+    auth_data = assertion.auth_data
+    if auth_data.rp_id_hash != hashlib.sha256(key.application.encode()).digest():
+        raise DdmError(0, "FIDO authenticator signed for the wrong application")
+    flags = int(auth_data.flags)
+    if flags & 0xc0:
+        raise DdmError(0, "FIDO authenticator returned unsupported attestation/extension data")
+    return _fido_wire_signature(
+        key.key_type, assertion.signature, flags, auth_data.counter)
+
+
+def _sign_with_fido_openssh(key: OpenSshSkPrivateKey, message: bytes,
+                            pin: str | None = None,
+                            device_path: str | None = None) -> bytes:
+    """Sign directly with the FIDO authenticator referenced by an OpenSSH key."""
+    try:
+        from fido2.hid import CtapHidDevice, open_device
+    except ImportError as e:  # pragma: no cover - dependency is declared
+        raise DdmError(0, "python-fido2 is required for FIDO token keys") from e
+
+    devices: list[Any] = []
+    try:
+        if device_path:
+            devices = [open_device(os.path.expanduser(device_path))]
+        else:
+            devices = list(CtapHidDevice.list_devices())
+        if not devices:
+            raise DdmError(0, "no FIDO HID authenticator found")
+        device = _fido_select_device(devices, key)
+        try:
+            return _sign_with_fido_ctap2(device, key, message, pin=pin)
+        except _NotCtap2Device:
+            return _sign_with_fido_ctap1(device, key, message)
+    except DdmError:
+        raise
+    except (OSError, ValueError) as e:
+        raise DdmError(0, f"cannot use FIDO authenticator: {e}") from e
+    finally:
+        for device in devices:
+            try:
+                device.close()
+            except Exception:
+                pass
 
 
 _PKCS11_KEY_TYPES = {"private"}
@@ -446,13 +895,23 @@ def _sign_with_pkcs11(uri: str, message: bytes,
 
 
 @dataclass
+class _TokenKeyActivation:
+    token_id: str
+    key_path: str
+    password: str | bytes | None
+    pkcs11_module: str | None
+    pkcs11_pin: str | bytes | None
+    fido_pin: str | None
+    fido_device: str | None
+
+
+@dataclass
 class DdmClient:
     base_url: str
     token: str = ""
     timeout: float = 30.0
-    _token_key_auth: tuple[
-        str, str, str | bytes | None, str | None, str | bytes | None
-    ] | None = field(default=None, init=False, repr=False)
+    _token_key_auth: _TokenKeyActivation | None = field(
+        default=None, init=False, repr=False)
     _token_key_expires_at: float = field(default=0, init=False, repr=False)
     _token_key_refreshing: bool = field(default=False, init=False, repr=False)
 
@@ -467,13 +926,15 @@ class DdmClient:
         if (not self._token_key_auth or self._token_key_refreshing
                 or time.time() < self._token_key_expires_at - 30):
             return
-        token_id, key_path, password, pkcs11_module, pkcs11_pin = (
-            self._token_key_auth)
+        auth = self._token_key_auth
         self._token_key_refreshing = True
         try:
             self.activate_token_key(
-                token_id, key_path, password,
-                pkcs11_module=pkcs11_module, pkcs11_pin=pkcs11_pin,
+                auth.token_id, auth.key_path, auth.password,
+                pkcs11_module=auth.pkcs11_module,
+                pkcs11_pin=auth.pkcs11_pin,
+                fido_pin=auth.fido_pin,
+                fido_device=auth.fido_device,
             )
         finally:
             self._token_key_refreshing = False
@@ -535,15 +996,20 @@ class DdmClient:
             self, token_id: str, private_key_path: str,
             password: str | bytes | None = None, *,
             pkcs11_module: str | None = None,
-            pkcs11_pin: str | bytes | None = None) -> dict:
+            pkcs11_pin: str | bytes | None = None,
+            fido_pin: str | None = None,
+            fido_device: str | None = None) -> dict:
         """Activate a public-key-bound token using a private key.
 
         RSA, ECDSA nistp256/nistp384/nistp521 and Ed25519 keys are
         supported. `private_key_path` can be an OpenSSH private key, an
         OpenSSH public key whose private half is held by ssh-agent, or a
         PKCS#11 URI such as `pkcs11:token=mytoken;object=mykey;type=private`.
-        PKCS#11 signing happens inside the token and supports RSA, ECDSA and
-        EdDSA mechanisms commonly exposed by TPM/HSM modules.
+        OpenSSH FIDO security-key files (`sk-ecdsa-sha2-nistp256/384` and
+        `sk-ssh-ed25519`) are used directly through CTAP when possible; their
+        public `.pub` half can also be signed through ssh-agent. PKCS#11
+        signing happens inside the token and supports RSA, ECDSA and EdDSA
+        mechanisms commonly exposed by TPM/HSM modules.
 
         `token_id` is the id returned when the token was minted. No reusable
         bearer secret is involved: this method signs the server's one-time
@@ -565,20 +1031,23 @@ class DdmClient:
             raise DdmError(0, "cryptography is required for token-key login") from e
 
         key = None
+        fido_key = None
         if not use_pkcs11:
             try:
                 key_bytes = open(os.path.expanduser(private_key_path), "rb").read()
             except OSError as e:
                 raise DdmError(0, f"cannot read token key: {e}") from e
             pw = password.encode() if isinstance(password, str) else password
-            try:
-                key = load_ssh_private_key(key_bytes, password=pw)
-            except (TypeError, ValueError) as e:
-                if _openssh_public_blob(key_bytes) is None:
-                    raise DdmError(0, f"cannot load OpenSSH private key: {e}") from e
-                # A .pub file means the private half may live in ssh-agent — the
-                # normal arrangement for non-exportable PKCS#11/TPM-backed keys.
-                key = None
+            fido_key = _parse_openssh_sk_private_key(key_bytes, password=pw)
+            if fido_key is None:
+                try:
+                    key = load_ssh_private_key(key_bytes, password=pw)
+                except (TypeError, ValueError) as e:
+                    if _openssh_public_blob(key_bytes) is None:
+                        raise DdmError(0, f"cannot load OpenSSH private key: {e}") from e
+                    # A .pub file means the private half may live in ssh-agent — the
+                    # normal arrangement for non-exportable PKCS#11/TPM-backed keys.
+                    key = None
             if key is not None:
                 supported = isinstance(key, (Ed25519PrivateKey, rsa.RSAPrivateKey,
                                              ec.EllipticCurvePrivateKey))
@@ -601,6 +1070,9 @@ class DdmClient:
                 private_key_path, signed,
                 module_path=pkcs11_module, pin=pkcs11_pin,
             )
+        elif fido_key is not None:
+            signature = _sign_with_fido_openssh(
+                fido_key, signed, pin=fido_pin, device_path=fido_device)
         elif key is None:
             signature = _sign_with_ssh_agent(private_key_path, signed)
         elif isinstance(key, Ed25519PrivateKey):
@@ -625,8 +1097,9 @@ class DdmClient:
         # Activated credentials are capped server-side (currently at one
         # hour). Keep the activation material in-process so unattended
         # automation can transparently re-sign a fresh one-time challenge.
-        self._token_key_auth = (
-            token_id, private_key_path, password, pkcs11_module, pkcs11_pin)
+        self._token_key_auth = _TokenKeyActivation(
+            token_id, private_key_path, password, pkcs11_module, pkcs11_pin,
+            fido_pin, fido_device)
         self._token_key_expires_at = float(r.get("expires_at") or 0)
         return r
 

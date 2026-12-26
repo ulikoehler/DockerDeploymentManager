@@ -37,8 +37,9 @@ For public-key-bound tokens, set `DDM_TOKEN_ID` plus `DDM_TOKEN_KEY` (or use
 `--token-id`/`--token-key`) instead of `DDM_TOKEN`; the client signs the
 server's one-time challenge with the private key, uses the resulting
 short-lived token, and transparently reactivates it before expiry. Ed25519,
-RSA (minimum 2048 bits server-side) and ECDSA nistp256/nistp384/nistp521 keys
-are supported:
+RSA (minimum 2048 bits server-side), ECDSA nistp256/nistp384/nistp521 and
+FIDO/U2F security keys (`sk-ssh-ed25519@openssh.com`,
+`sk-ecdsa-sha2-nistp256/384@openssh.com`) are supported:
 
 ```bash
 # once: create a dedicated key if needed, then paste id_ddm.pub when minting
@@ -79,6 +80,43 @@ RSA keys use SHA-256 PKCS#1 v1.5 signatures; ECDSA uses the curve-mandated
 SHA-2 hash and is sent to DDM in ASN.1 DER form. EdDSA keys use pure EdDSA;
 the server currently accepts Ed25519 public keys. The server additionally
 enforces RSA keys of at least 2048 bits.
+
+### FIDO/U2F security keys
+
+OpenSSH security keys (`ssh-keygen -t ed25519-sk` or `ssh-keygen -t ecdsa-sk`,
+optionally `-O application=ssh:…`) are supported directly. Paste the `.pub`
+file when minting the token and point `DDM_TOKEN_KEY` at the **private** key
+file — it contains no private key material, only the credential handle, so it
+is safe to copy between machines, but the physical authenticator must be
+attached when signing:
+
+```bash
+ssh-keygen -t ed25519-sk -f ~/.ssh/id_ddm_sk   # touch the key when prompted
+# paste ~/.ssh/id_ddm_sk.pub in the token UI / API, then:
+DDM_TOKEN_ID=<token-id> DDM_TOKEN_KEY=~/.ssh/id_ddm_sk ddm-client services
+```
+
+The executable talks to the authenticator over CTAP HID itself; neither
+`ssh-agent` nor OpenSSH's middleware setup is required. Encrypted key files
+are decrypted with `--token-key-password`/`DDM_TOKEN_KEY_PASSWORD` as usual.
+If the authenticator has a PIN, pass `--fido-pin`/ `DDM_FIDO_PIN` or use
+`--fido-pin prompt` for an interactive prompt (UV-only authenticators such as
+biometric keys need no PIN). When several authenticators are attached, the
+client probes them for the credential; `--fido-device`/`DDM_FIDO_DEVICE`
+(`/dev/hidrawN`) forces a specific one. Plain U2F-only keys work for
+`ecdsa-sha2-nistp256` credentials without user verification.
+
+Notes:
+
+* the server verifies the same payload construction OpenSSH uses —
+  `SHA256(application) || flags || counter || SHA256(challenge)` — so
+  user-presence and user-verification requirements of the credential are
+  enforced by the hardware itself.
+* `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp384@openssh.com`
+  credentials always require a CTAP2 authenticator; CTAP1/U2F fallback only
+  exists for `ecdsa-sha2-nistp256`.
+* keys generated with a custom `-O application=` string work unchanged; the
+  application is embedded in the public key.
 
 ### ssh-agent keys
 

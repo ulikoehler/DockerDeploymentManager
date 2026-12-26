@@ -29,6 +29,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--token-key", default=os.environ.get("DDM_TOKEN_KEY"),
                    help="OpenSSH private key, agent-backed public key, or "
                         "pkcs11: URI for --token-id")
+    p.add_argument("--token-key-password",
+                   default=os.environ.get("DDM_TOKEN_KEY_PASSWORD"),
+                   help="passphrase for an encrypted OpenSSH token key; "
+                        "use 'prompt' to ask interactively")
+    p.add_argument("--fido-pin", default=os.environ.get("DDM_FIDO_PIN"),
+                   help="FIDO authenticator PIN; use 'prompt' to ask interactively")
+    p.add_argument("--fido-device", default=os.environ.get("DDM_FIDO_DEVICE"),
+                   help="FIDO HID device path (for example /dev/hidraw0)")
     p.add_argument("--pkcs11-module",
                    default=os.environ.get("DDM_PKCS11_MODULE")
                    or os.environ.get("PKCS11_MODULE"),
@@ -216,9 +224,16 @@ def get_client(args) -> DdmClient:
                     "PKCS#11 user PIN (empty if the token does not need one): ")
             if pkcs11_pin == "":
                 pkcs11_pin = None
+        token_key_password = args.token_key_password
+        if token_key_password and token_key_password.lower() == "prompt":
+            token_key_password = getpass.getpass("token key passphrase: ")
+        fido_pin = args.fido_pin
+        if fido_pin and fido_pin.lower() == "prompt":
+            fido_pin = getpass.getpass("FIDO authenticator PIN: ")
         c.activate_token_key(
-            args.token_id, args.token_key,
+            args.token_id, args.token_key, token_key_password,
             pkcs11_module=args.pkcs11_module, pkcs11_pin=pkcs11_pin,
+            fido_pin=fido_pin, fido_device=args.fido_device,
         )
     if not c.token:
         user = args.user or input("user: ")

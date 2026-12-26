@@ -522,3 +522,159 @@ def test_activate_token_key_uses_direct_pkcs11(monkeypatch):
         "/module.so", "1234",
     )]
     assert base64.urlsafe_b64decode(seen_http["signature"] + "==") == b"pkcs11-signature"
+
+
+def _test_ssh_string(data: bytes) -> bytes:
+    import struct
+    return struct.pack(">I", len(data)) + data
+
+
+def _test_u32(value: int) -> bytes:
+    import struct
+    return struct.pack(">I", value)
+
+
+def _test_sk_private_file(password: bytes | None = None) -> bytes:
+    """Build a syntactically valid OpenSSH sk-ed25519 private-key file."""
+    import base64
+    key_type = b"sk-ssh-ed25519@openssh.com"
+    public_key = bytes(range(32))
+    application = b"ssh:"
+    key_handle = b"test-fido-key-handle"
+    flags = 1
+
+    public_blob = (_test_ssh_string(key_type) + _test_ssh_string(public_key)
+                   + _test_ssh_string(application))
+    secret = _test_u32(0x01020304) + _test_u32(0x01020304)
+    secret += _test_ssh_string(key_type)
+    secret += _test_ssh_string(public_key)
+    secret += _test_ssh_string(application)
+    secret += bytes([flags])
+    secret += _test_ssh_string(key_handle)
+    secret += _test_ssh_string(b"")  # reserved
+    secret += _test_ssh_string(b"")  # comment
+    block_len = 8 if password is None else 16
+    padlen = block_len - (len(secret) % block_len)
+    secret += bytes(range(1, padlen + 1))
+
+    if password is None:
+        ciphername = b"none"
+        kdfname = b"none"
+        kdfoptions = b""
+        stored_secret = secret
+    else:
+        from bcrypt import kdf as bcrypt_kdf
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        ciphername = b"aes256-ctr"
+        kdfname = b"bcrypt"
+        salt = b"0123456789abcdef"
+        rounds = 1
+        kdfoptions = _test_ssh_string(salt) + _test_u32(rounds)
+        seed = bcrypt_kdf(password, salt, 32 + 16, rounds, True)
+        encryptor = Cipher(algorithms.AES(seed[:32]), modes.CTR(seed[32:])).encryptor()
+        stored_secret = encryptor.update(secret) + encryptor.finalize()
+
+    wire = b"openssh-key-v1\0"
+    wire += _test_ssh_string(ciphername)
+    wire += _test_ssh_string(kdfname)
+    wire += _test_ssh_string(kdfoptions)
+    wire += _test_u32(1)
+    wire += _test_ssh_string(public_blob)
+    wire += _test_ssh_string(stored_secret)
+    encoded = base64.b64encode(wire)
+    return (b"-----BEGIN OPENSSH PRIVATE KEY-----\n" + encoded
+            + b"\n-----END OPENSSH PRIVATE KEY-----\n")
+
+
+def test_parse_openssh_fido_private_key_unencrypted():
+    from ddm_client.client import _parse_openssh_sk_private_key
+    key = _parse_openssh_sk_private_key(_test_sk_private_file())
+    assert key is not None
+    assert key.key_type == "sk-ssh-ed25519@openssh.com"
+    assert key.application == "ssh:"
+    assert key.flags == 1
+    assert key.key_handle == b"test-fido-key-handle"
+
+
+def test_parse_openssh_fido_private_key_encrypted():
+    from ddm_client.client import _parse_openssh_sk_private_key
+    data = _test_sk_private_file(password=b"correct horse")
+    key = _parse_openssh_sk_private_key(data, password=b"correct horse")
+    assert key is not None
+    assert key.key_handle == b"test-fido-key-handle"
+    with pytest.raises(DdmError):
+        _parse_openssh_sk_private_key(data, password=b"wrong")
+
+
+def test_fido_wire_signature_encodes_openssh_format():
+    import struct
+    from cryptography.hazmat.primitives.asymmetric.utils import (
+        decode_dss_signature, encode_dss_signature,
+    )
+    from ddm_client.client import _fido_wire_signature, _read_ssh_string
+
+    der = encode_dss_signature(0x80, 1)
+    wire = _fido_wire_signature(
+        "sk-ecdsa-sha2-nistp256@openssh.com", der, 0x05, 42)
+    alg, pos = _read_ssh_string(wire, 0)
+    material, pos = _read_ssh_string(wire, pos)
+    assert alg == b"sk-ecdsa-sha2-nistp256@openssh.com"
+    assert wire[pos:] == b"\x05" + struct.pack(">I", 42)
+    r_raw, pos = _read_ssh_string(material, 0)
+    s_raw, pos = _read_ssh_string(material, pos)
+    assert pos == len(material)
+    r, s = int.from_bytes(r_raw, "big"), int.from_bytes(s_raw, "big")
+    assert (r, s) == decode_dss_signature(der) == (0x80, 1)
+
+
+def test_agent_wire_signature_passes_fido_signature_object_through():
+    from ddm_client.client import _agent_wire_signature_to_ddm
+
+    key_type = b"sk-ssh-ed25519@openssh.com"
+    key_blob = (_test_ssh_string(key_type) + _test_ssh_string(bytes(range(32)))
+                + _test_ssh_string(b"ssh:"))
+    signature = (_test_ssh_string(key_type) + _test_ssh_string(b"x" * 64)
+                 + b"\x05\x00\x00\x00\x2a")
+    assert _agent_wire_signature_to_ddm(key_blob, signature) == signature
+
+
+def test_activate_token_key_uses_direct_fido(tmp_path, monkeypatch):
+    import base64
+    import ddm_client.client as client_mod
+
+    key_path = tmp_path / "id_sk"
+    key_path.write_bytes(_test_sk_private_file())
+    challenge = b"0123456789abcdef0123456789abcdef"
+    calls = []
+    seen_http = {}
+
+    def fake_sign(key, message, pin=None, device_path=None):
+        calls.append((key, message, pin, device_path))
+        return b"fido-wire-signature"
+
+    monkeypatch.setattr(client_mod, "_sign_with_fido_openssh", fake_sign)
+
+    def h(req):
+        body = json.loads(req.content)
+        if req.url.path == "/api/auth/token-key/challenge":
+            return ok({
+                "challenge_id": "cid",
+                "challenge": base64.urlsafe_b64encode(challenge).decode().rstrip("="),
+                "expires_in": 120,
+            })
+        assert req.url.path == "/api/auth/token-key/login"
+        seen_http.update(body)
+        return ok({"token": "activated", "name": "u", "roles": [],
+                   "expires_at": int(time.time()) + 3600})
+
+    c = make_client(h)
+    r = c.activate_token_key(
+        "tid", str(key_path), fido_pin="123456", fido_device="/dev/hidraw99")
+    assert r["token"] == "activated"
+    key, message, pin, device = calls[0]
+    assert key.key_handle == b"test-fido-key-handle"
+    assert message == b"ddm/token-key-login/v1\0" + challenge
+    assert pin == "123456"
+    assert device == "/dev/hidraw99"
+    assert (base64.urlsafe_b64decode(seen_http["signature"] + "==")
+            == b"fido-wire-signature")

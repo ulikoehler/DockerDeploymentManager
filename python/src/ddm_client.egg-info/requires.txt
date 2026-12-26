@@ -2,6 +2,8 @@ httpx>=0.27
 websockets>=12
 cryptography<52,>=41
 python-pkcs11<0.11,>=0.10.1
+fido2<3,>=2.3.0
+bcrypt<6,>=4.1
 
 [dev]
 pytest>=8

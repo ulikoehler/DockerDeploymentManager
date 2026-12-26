@@ -17,8 +17,10 @@ MCP-connected agents; keep it in sync with `crates/ddm-server/src/mcp.rs`.
   itself, even outside its `services` allowlist), `create_domain`,
   `browser_login` and `read_other_service_files`. Scoped tokens only ever
   narrow permissions. A token can alternatively be minted with a supported OpenSSH
-  `public_key` (`ssh-ed25519`, `ssh-rsa`, or
-  `ecdsa-sha2-nistp256`/`nistp384`/`nistp521`); then no reusable bearer secret
+  `public_key` (`ssh-ed25519`, `ssh-rsa`,
+  `ecdsa-sha2-nistp256`/`nistp384`/`nistp521`, or the OpenSSH FIDO security-key
+  types `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com` and
+  `sk-ecdsa-sha2-nistp384@openssh.com`); then no reusable bearer secret
   is handed out. The response contains a `token_id`, which the client activates
   by calling `POST /api/auth/token-key/challenge`, signing
   `b"ddm/token-key-login/v1\0" + decoded_challenge` with the matching
@@ -26,8 +28,13 @@ MCP-connected agents; keep it in sync with `crates/ddm-server/src/mcp.rs`.
   `POST /api/auth/token-key/login` for a short-lived bearer credential. The
   submitted signature is algorithm-native: raw 64-byte Ed25519, raw RSA
   PKCS#1 v1.5 with SHA-256/SHA-512, or ASN.1 DER ECDSA with the curve's SHA-2
-  hash. The `ddm-client` executable implements this flow for OpenSSH files,
-  ssh-agent keys, and direct PKCS#11/TPM keys selected with a `pkcs11:` URI.
+  hash. Security keys instead submit the OpenSSH `sk-*` signature blob, which
+  the server verifies over the FIDO payload
+  `SHA256(application) || flags || counter || SHA256(message)`. The
+  `ddm-client` executable implements this flow for OpenSSH files,
+  ssh-agent keys, direct PKCS#11/TPM keys selected with a `pkcs11:` URI, and
+  FIDO security keys referenced by `ssh-keygen -t ed25519-sk`/`ecdsa-sk`
+  private key files (it talks to the authenticator over CTAP HID itself).
 - **Async operations**: long-running calls (git clone/pull, backup run,
   restores, command execution, systemd restarts) return an
   `execution_id`. Poll it with `execution_get` until `status` is

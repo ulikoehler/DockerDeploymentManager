@@ -545,12 +545,15 @@ PY`;
             @change=${(e: Event) => (this.usePublicKey = (e.target as HTMLInputElement).checked)}>
             bind to a public key instead of issuing a bearer secret</label>
           ${this.usePublicKey
-            ? html`<textarea style="width:100%;min-height:4em" placeholder="ssh-ed25519 / ecdsa-sha2-nistp384 / ssh-rsa AAAA… comment"
+            ? html`<textarea style="width:100%;min-height:4em" placeholder="ssh-ed25519 / ecdsa-sha2-nistp384 / sk-ssh-ed25519@openssh.com AAAA… comment"
                 .value=${this.publicKey}
                 @input=${(e: Event) => (this.publicKey = (e.target as HTMLTextAreaElement).value)}></textarea>
               <p class="muted">the response contains only a token id — no reusable bearer token. The client
                 requests a one-time challenge, signs it (with DDM's domain-separation prefix) using the matching private key, and receives a
-                short-lived (max 1h) bearer credential. OpenSSH <code>ssh-ed25519</code>, <code>ssh-rsa</code> (SHA-2 signatures), and <code>ecdsa-sha2-nistp256/384/521</code> keys are accepted. RSA keys must be at least 2048 bits.</p>`
+                short-lived (max 1h) bearer credential. OpenSSH <code>ssh-ed25519</code>, <code>ssh-rsa</code> (SHA-2 signatures), and <code>ecdsa-sha2-nistp256/384/521</code> keys are accepted, plus FIDO security-key types
+                <code>sk-ssh-ed25519@openssh.com</code> and <code>sk-ecdsa-sha2-nistp256/384@openssh.com</code>
+                (paste the <code>.pub</code> of a key generated with <code>ssh-keygen -t ed25519-sk</code> or
+                <code>-t ecdsa-sk</code>). RSA keys must be at least 2048 bits.</p>`
             : html`<p class="muted">default: a symmetric bearer token is generated once and can be used
                 directly as <code>Authorization: Bearer …</code>.</p>`}
         </fieldset>

@@ -66,7 +66,8 @@ optionally `restic` for backups.
   (`ddm-server user …`).
 - **Agent tokens** — scoped, time-limited bearer tokens for MCP/REST
   automation; alternatively OpenSSH public-key-bound grants (Ed25519, RSA,
-  or ECDSA) that hand out no reusable secret and are activated by one-time challenge signatures.
+  ECDSA, or FIDO `sk-*` security keys) that hand out no reusable secret and
+  are activated by one-time challenge signatures.
 - **GitOps** — mirror a git repo into the service root/config dir via
   webhook (HMAC/GitLab-token verified) or interval pull; optional opt-in
   push-back of local changes.

@@ -353,6 +353,18 @@ pub(crate) enum TokenPublicKey {
     EcdsaP256(p256::ecdsa::VerifyingKey),
     EcdsaP384(p384::ecdsa::VerifyingKey),
     EcdsaP521(p521::ecdsa::VerifyingKey),
+    SkEcdsaP256 {
+        key: p256::ecdsa::VerifyingKey,
+        application: Vec<u8>,
+    },
+    SkEcdsaP384 {
+        key: p384::ecdsa::VerifyingKey,
+        application: Vec<u8>,
+    },
+    SkEd25519 {
+        key: VerifyingKey,
+        application: Vec<u8>,
+    },
 }
 
 fn encode_ssh_string(bytes: &[u8]) -> Vec<u8> {
@@ -375,7 +387,7 @@ fn encode_ssh_mpint(bytes: &[u8]) -> Vec<u8> {
 fn read_ssh_mpint<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
     let raw = read_ssh_string(buf, pos)?;
     if raw.first().is_some_and(|b| b & 0x80 != 0) {
-        bail!("negative mpint in OpenSSH RSA key");
+        bail!("negative mpint in OpenSSH key");
     }
     let mut bytes = raw;
     while bytes.first() == Some(&0) {
@@ -397,15 +409,21 @@ pub(crate) fn parse_ssh_public_key(input: &str) -> Result<(TokenPublicKey, Strin
         bail!("public_key must be an OpenSSH public key");
     }
     let rsa_kind = matches!(input_kind, "ssh-rsa" | "rsa-sha2-256" | "rsa-sha2-512");
+    let sk_ecdsa_kind = matches!(
+        input_kind,
+        "sk-ecdsa-sha2-nistp256@openssh.com" | "sk-ecdsa-sha2-nistp384@openssh.com"
+    );
     let supported = input_kind == "ssh-ed25519"
         || rsa_kind
+        || sk_ecdsa_kind
+        || input_kind == "sk-ssh-ed25519@openssh.com"
         || matches!(
             input_kind,
             "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521"
         );
     if !supported {
         bail!(
-            "unsupported OpenSSH public key type; supported types are ssh-ed25519, ssh-rsa, rsa-sha2-256, rsa-sha2-512, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521"
+            "unsupported OpenSSH public key type; supported types are ssh-ed25519, ssh-rsa, rsa-sha2-256, rsa-sha2-512, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521, sk-ecdsa-sha2-nistp256@openssh.com, sk-ecdsa-sha2-nistp384@openssh.com, sk-ssh-ed25519@openssh.com"
         );
     }
     let wire = base64::engine::general_purpose::STANDARD
@@ -459,6 +477,86 @@ pub(crate) fn parse_ssh_public_key(input: &str) -> Result<(TokenPublicKey, Strin
         canonical.extend_from_slice(&encode_ssh_mpint(&key.e_bytes()));
         canonical.extend_from_slice(&encode_ssh_mpint(&key.n_bytes()));
         (TokenPublicKey::Rsa(key), "ssh-rsa", canonical)
+    } else if sk_ecdsa_kind || input_kind == "sk-ssh-ed25519@openssh.com" {
+        fn validate_sk_application(application: &[u8]) -> Result<Vec<u8>> {
+            if application.is_empty()
+                || application.len() > 1024
+                || application.contains(&0)
+                || std::str::from_utf8(application).is_err()
+            {
+                bail!("invalid FIDO application string in OpenSSH key");
+            }
+            Ok(application.to_vec())
+        }
+
+        if input_kind == "sk-ssh-ed25519@openssh.com" {
+            if alg != b"sk-ssh-ed25519@openssh.com" {
+                bail!("OpenSSH key payload does not match sk-ssh-ed25519@openssh.com");
+            }
+            let raw = read_ssh_string(&wire, &mut pos)?;
+            let application = read_ssh_string(&wire, &mut pos)?;
+            if pos != wire.len() {
+                bail!("unexpected trailing data in OpenSSH key");
+            }
+            let raw: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| anyhow!("sk-ssh-ed25519 public key must be 32 bytes"))?;
+            let key = VerifyingKey::from_bytes(&raw).context("invalid Ed25519 public key")?;
+            if key.is_weak() {
+                bail!("sk-ssh-ed25519 public key is weak/small-order");
+            }
+            let application = validate_sk_application(application)?;
+            let mut canonical = encode_ssh_string(b"sk-ssh-ed25519@openssh.com");
+            canonical.extend_from_slice(&encode_ssh_string(&raw));
+            canonical.extend_from_slice(&encode_ssh_string(&application));
+            (
+                TokenPublicKey::SkEd25519 { key, application },
+                "sk-ssh-ed25519@openssh.com",
+                canonical,
+            )
+        } else {
+            let curve_name = read_ssh_string(&wire, &mut pos)?;
+            let point = read_ssh_string(&wire, &mut pos)?;
+            let application = read_ssh_string(&wire, &mut pos)?;
+            if pos != wire.len() {
+                bail!("unexpected trailing data in OpenSSH key");
+            }
+            let application = validate_sk_application(application)?;
+            macro_rules! sk_ecdsa_key {
+                ($variant:ident, $module:ident, $kind:literal, $curve:literal) => {{
+                    if alg != $kind.as_bytes() || curve_name != $curve.as_bytes() {
+                        bail!(concat!("OpenSSH key payload does not match ", $kind));
+                    }
+                    let key = $module::ecdsa::VerifyingKey::from_sec1_bytes(point)
+                        .map_err(|_| anyhow!(concat!("invalid ", $kind, " public key")))?;
+                    let sec1 = key.to_sec1_point(false);
+                    let mut canonical = encode_ssh_string($kind.as_bytes());
+                    canonical.extend_from_slice(&encode_ssh_string($curve.as_bytes()));
+                    canonical.extend_from_slice(&encode_ssh_string(sec1.as_bytes()));
+                    canonical.extend_from_slice(&encode_ssh_string(&application));
+                    (
+                        TokenPublicKey::$variant { key, application },
+                        $kind,
+                        canonical,
+                    )
+                }};
+            }
+            match input_kind {
+                "sk-ecdsa-sha2-nistp256@openssh.com" => sk_ecdsa_key!(
+                    SkEcdsaP256,
+                    p256,
+                    "sk-ecdsa-sha2-nistp256@openssh.com",
+                    "nistp256"
+                ),
+                "sk-ecdsa-sha2-nistp384@openssh.com" => sk_ecdsa_key!(
+                    SkEcdsaP384,
+                    p384,
+                    "sk-ecdsa-sha2-nistp384@openssh.com",
+                    "nistp384"
+                ),
+                _ => unreachable!("unsupported security-key kind was rejected above"),
+            }
+        }
     } else {
         let curve_name = read_ssh_string(&wire, &mut pos)?;
         let point = read_ssh_string(&wire, &mut pos)?;
@@ -535,6 +633,68 @@ fn verify_rsa_signature(key: &rsa::PublicKey, message: &[u8], signature: &[u8]) 
     .is_ok()
 }
 
+/// Data a FIDO authenticator signs for an OpenSSH security key. Unlike
+/// ordinary SSH keys this is not the message itself: the relying-party
+/// application hash, authenticator flags and signature counter are part of
+/// the signed input. No SSH extensions are currently defined, so the wire
+/// signature carries no extension bytes.
+pub(crate) fn token_sk_signing_message(
+    application: &[u8],
+    flags: u8,
+    counter: u32,
+    message: &[u8],
+) -> Vec<u8> {
+    let app_hash = sha2v11::Sha256::digest(application);
+    let msg_hash = sha2v11::Sha256::digest(message);
+    let mut out = Vec::with_capacity(32 + 1 + 4 + 32);
+    out.extend_from_slice(&app_hash);
+    out.push(flags);
+    out.extend_from_slice(&counter.to_be_bytes());
+    out.extend_from_slice(&msg_hash);
+    out
+}
+
+struct SkSignature<'a> {
+    alg: &'a [u8],
+    material: &'a [u8],
+    flags: u8,
+    counter: u32,
+}
+
+fn parse_sk_signature(signature: &[u8]) -> Result<SkSignature<'_>> {
+    let mut pos = 0usize;
+    let alg = read_ssh_string(signature, &mut pos)?;
+    let material = read_ssh_string(signature, &mut pos)?;
+    if signature.len().saturating_sub(pos) != 5 {
+        bail!("malformed OpenSSH security-key signature");
+    }
+    let flags = signature[pos];
+    pos += 1;
+    let counter = u32::from_be_bytes(signature[pos..pos + 4].try_into().unwrap());
+    // Attestation data (0x40) never appears in assertions. Extension data
+    // (0x80) would alter the signed byte layout, but the OpenSSH security-key
+    // signature format has no field from which it could be reconstructed.
+    if flags & 0xc0 != 0 {
+        bail!("unsupported OpenSSH security-key signature flags");
+    }
+    Ok(SkSignature {
+        alg,
+        material,
+        flags,
+        counter,
+    })
+}
+
+fn read_ssh_mpint_fixed<const N: usize>(buf: &[u8], pos: &mut usize) -> Result<[u8; N]> {
+    let raw = read_ssh_mpint(buf, pos)?;
+    if raw.len() > N {
+        bail!("ECDSA signature scalar is too large");
+    }
+    let mut out = [0u8; N];
+    out[N - raw.len()..].copy_from_slice(raw);
+    Ok(out)
+}
+
 fn verify_token_key_signature(
     public_key: &str,
     message: &[u8],
@@ -575,6 +735,71 @@ fn verify_token_key_signature(
             Ok(sig) => key.verify(message, &sig).is_ok(),
             Err(_) => false,
         },
+        TokenPublicKey::SkEd25519 { key, application } => {
+            let parsed = match parse_sk_signature(&sig_bytes) {
+                Ok(v) => v,
+                Err(_) => return Ok(false),
+            };
+            if parsed.alg != b"sk-ssh-ed25519@openssh.com" {
+                return Ok(false);
+            }
+            let sig_raw: [u8; 64] = match parsed.material.try_into() {
+                Ok(v) => v,
+                Err(_) => return Ok(false),
+            };
+            let sig = Signature::from_bytes(&sig_raw);
+            let signed =
+                token_sk_signing_message(&application, parsed.flags, parsed.counter, message);
+            key.verify_strict(&signed, &sig).is_ok()
+        }
+        TokenPublicKey::SkEcdsaP256 { key, application } => {
+            let parsed = match parse_sk_signature(&sig_bytes) {
+                Ok(v) => v,
+                Err(_) => return Ok(false),
+            };
+            if parsed.alg != b"sk-ecdsa-sha2-nistp256@openssh.com" {
+                return Ok(false);
+            }
+            let mut pos = 0usize;
+            let (r, s) = match (
+                read_ssh_mpint_fixed::<32>(parsed.material, &mut pos),
+                read_ssh_mpint_fixed::<32>(parsed.material, &mut pos),
+            ) {
+                (Ok(r), Ok(s)) if pos == parsed.material.len() => (r, s),
+                _ => return Ok(false),
+            };
+            let sig = match p256::ecdsa::Signature::from_scalars(r, s) {
+                Ok(sig) => sig,
+                Err(_) => return Ok(false),
+            };
+            let signed =
+                token_sk_signing_message(&application, parsed.flags, parsed.counter, message);
+            key.verify(&signed, &sig).is_ok()
+        }
+        TokenPublicKey::SkEcdsaP384 { key, application } => {
+            let parsed = match parse_sk_signature(&sig_bytes) {
+                Ok(v) => v,
+                Err(_) => return Ok(false),
+            };
+            if parsed.alg != b"sk-ecdsa-sha2-nistp384@openssh.com" {
+                return Ok(false);
+            }
+            let mut pos = 0usize;
+            let (r, s) = match (
+                read_ssh_mpint_fixed::<48>(parsed.material, &mut pos),
+                read_ssh_mpint_fixed::<48>(parsed.material, &mut pos),
+            ) {
+                (Ok(r), Ok(s)) if pos == parsed.material.len() => (r, s),
+                _ => return Ok(false),
+            };
+            let sig = match p384::ecdsa::Signature::from_scalars(r, s) {
+                Ok(sig) => sig,
+                Err(_) => return Ok(false),
+            };
+            let signed =
+                token_sk_signing_message(&application, parsed.flags, parsed.counter, message);
+            key.verify(&signed, &sig).is_ok()
+        }
     })
 }
 
