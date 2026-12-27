@@ -9,6 +9,7 @@ import {
   apiDeleteNotifier,
 } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 import { ddmConfirm } from '../dialog';
 
 const NOTIFIER_TYPES = ['slack_webhook', 'telegram', 'email', 'webhook'] as const;
@@ -184,8 +185,8 @@ export class DdmMonitorPanel extends LitElement {
           </div>`,
         )}
         <div class="row" style="margin-top:.6em">
-          <button @click=${this.save}>save</button>
-          <button class="secondary" @click=${() => (this.editing = null)}>cancel</button>
+          <button class="icon-btn" title="save notifier" aria-label="save notifier" @click=${this.save}>${icon('save')}</button>
+          <button class="secondary icon-btn" title="cancel" aria-label="cancel" @click=${() => (this.editing = null)}>${icon('x')}</button>
           <span class="muted">Secret fields left blank keep their current value.</span>
         </div>
       </div>`;
@@ -211,7 +212,7 @@ export class DdmMonitorPanel extends LitElement {
         <div class="row">
           <h3>Notifiers</h3>
           ${this.admin && !this.editing
-            ? html`<button class="small" @click=${() => this.startEdit()}>add</button>`
+            ? html`<button class="small icon-btn" title="add notifier" aria-label="add notifier" @click=${() => this.startEdit()}>${icon('plus')}</button>`
             : ''}
         </div>
         ${this.editing ? this.renderForm() : ''}
@@ -221,13 +222,13 @@ export class DdmMonitorPanel extends LitElement {
                 (n: any) => html`<tr>
                   <td>${n.id || n.type}</td><td class="muted">${n.type}</td>
                   <td class="row">
-                    <button class="small secondary" @click=${async () => {
+                    <button class="small secondary icon-btn" title="send test notification" aria-label="send test notification" @click=${async () => {
                       try { await apiNotifierTest(n.id, 'test from ddm UI'); this.msg = 'sent'; }
                       catch (e: any) { this.msg = e.message; }
-                    }}>test</button>
+                    }}>${icon('send')}</button>
                     ${this.admin
-                      ? html`<button class="small secondary" @click=${() => this.startEdit(n)}>edit</button>
-                          <button class="small danger" @click=${() => this.removeNotifier(n.id)}>delete</button>`
+                      ? html`<button class="small secondary icon-btn" title="edit notifier" aria-label="edit notifier" @click=${() => this.startEdit(n)}>${icon('edit')}</button>
+                          <button class="small danger icon-btn" title="delete notifier" aria-label="delete notifier" @click=${() => this.removeNotifier(n.id)}>${icon('trash')}</button>`
                       : ''}
                   </td>
                 </tr>`,

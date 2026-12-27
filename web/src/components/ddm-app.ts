@@ -5,6 +5,7 @@ import { sharedStyles } from '../styles';
 import { dirtyCount } from '../dirty';
 import { timeAgo } from '../time';
 import { ddmConfirm } from '../dialog';
+import { icon, type IconName } from '../icons';
 import './ddm-login';
 import './ddm-service-list';
 import './ddm-service-detail';
@@ -55,10 +56,12 @@ export class DdmApp extends LitElement {
       nav { display: flex; gap: 0.15em; flex-wrap: wrap; }
       nav a {
         color: var(--text-dim); text-decoration: none;
+        display: inline-flex; align-items: center; gap: 0.35em;
         padding: 0.38em 0.85em; border-radius: 999px;
         font-size: 0.88em; font-weight: 500;
         transition: color .15s ease, background .15s ease, box-shadow .15s ease;
       }
+      nav a .ddm-icon { width: 0.95em; height: 0.95em; }
       nav a:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
       nav a.active {
         color: #fff;
@@ -264,13 +267,14 @@ export class DdmApp extends LitElement {
     this.authed = false;
   }
 
-  private navLink(v: string, label: string) {
+  private navLink(v: string, label: string, iconName?: IconName) {
     const active = this.view.name === v || (v === 'services' && this.view.name === 'service');
     const dot =
       v === 'monitor' && this.monitorAlerts > 0
         ? html`<span class="alert-dot" title="${this.monitorAlerts} service(s) alerting"></span>`
         : '';
-    return html`<a class="${active ? 'active' : ''}" href="#/${v === 'services' ? '' : v}">${label}${dot}</a>`;
+    return html`<a class="${active ? 'active' : ''}" href="#/${v === 'services' ? '' : v}">
+      ${iconName ? icon(iconName) : ''}${label}${dot}</a>`;
   }
 
   render() {
@@ -281,34 +285,35 @@ export class DdmApp extends LitElement {
       <header>
         <span class="brand">DDM</span>
         <nav>
-          ${this.navLink('services', 'Services')}
-          ${this.navLink('commands', 'Commands')}
-          ${this.navLink('monitor', 'Monitoring')}
-          ${this.navLink('events', 'Events')}
-          ${this.navLink('executions', 'Executions')}
-          ${this.isAdmin ? this.navLink('users', 'Users') : ''}
-          ${this.isAdmin ? this.navLink('audit', 'Audit') : ''}
-          ${this.isAdmin ? this.navLink('gitops', 'GitOps') : ''}
-          ${this.navLink('token', 'Tokens')}
-          ${this.navLink('api', 'API')}
+          ${this.navLink('services', 'Services', 'container')}
+          ${this.navLink('commands', 'Commands', 'terminal')}
+          ${this.navLink('monitor', 'Monitoring', 'activity')}
+          ${this.navLink('events', 'Events', 'bell')}
+          ${this.navLink('executions', 'Executions', 'history')}
+          ${this.isAdmin ? this.navLink('users', 'Users', 'users') : ''}
+          ${this.isAdmin ? this.navLink('audit', 'Audit', 'list') : ''}
+          ${this.isAdmin ? this.navLink('gitops', 'GitOps', 'gitops') : ''}
+          ${this.navLink('token', 'Tokens', 'key')}
+          ${this.navLink('api', 'API', 'book')}
         </nav>
         <span class="spacer"></span>
         <a class="user-chip" style="text-decoration:none"
           href="https://github.com/ulikoehler/DockerDeploymentManager"
-          target="_blank" rel="noopener" title="documentation">docs</a>
+          target="_blank" rel="noopener" title="documentation">${icon('book')}docs</a>
         <span class="user-chip"><span class="dot"></span>${this.userName}</span>
-        <button class="secondary small" title="toggle light/dark theme"
-          @click=${this.toggleTheme}>${this.theme === 'light' ? '☾' : '☀'}</button>
-        <button class="secondary small" @click=${this.logout}>logout</button>
+        <button class="secondary small icon-btn" title="toggle light/dark theme"
+          aria-label="toggle light/dark theme" @click=${this.toggleTheme}>${icon(this.theme === 'light' ? 'moon' : 'sun')}</button>
+        <button class="secondary small icon-btn" title="log out" aria-label="log out" @click=${this.logout}>${icon('logout')}</button>
       </header>
       <main>
         ${this.lastFailure
           ? html`<div class="card" style="border-left:3px solid #e5534b;display:flex;gap:.8em;align-items:center">
-              <span class="error">✗</span>
+              <span class="error">${icon('alert')}</span>
               <span style="flex:1">execution failed: <b>${this.lastFailure.title}</b>
                 <span class="muted">— ${this.lastFailure.service ?? 'global'} · ${this.lastFailure.user} · ${timeAgo(this.lastFailure.finished_at)}</span></span>
-              <a href="#/executions">view executions</a>
-              <button class="small secondary" @click=${() => (this.lastFailure = null)}>dismiss</button>
+              <a href="#/executions">${icon('history')}view executions</a>
+              <button class="small secondary icon-btn" title="dismiss" aria-label="dismiss"
+                @click=${() => (this.lastFailure = null)}>${icon('x')}</button>
             </div>`
           : ''}
         ${this.renderView()}

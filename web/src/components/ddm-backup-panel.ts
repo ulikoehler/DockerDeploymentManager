@@ -6,6 +6,7 @@ import {
   apiBackupGlobalGet, apiBackupGlobalPut, apiMe,
 } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 import { ddmConfirm, ddmPrompt } from '../dialog';
 import './ddm-code-editor';
 
@@ -219,11 +220,11 @@ export class DdmBackupPanel extends LitElement {
             `
           : ''}
         <div class="toolbar">
-          <button class="small" @click=${this.provision}>provision</button>
-          <button class="small" @click=${this.run}>run now</button>
-          <button class="small secondary" @click=${this.loadSnapshots}>snapshots</button>
-          <button class="small secondary" @click=${this.forget}>forget --prune</button>
-          <button class="small secondary" @click=${this.startEdit}>config</button>
+          <button class="small icon-btn" title="provision backup" aria-label="provision backup" @click=${this.provision}>${icon('wrench')}</button>
+          <button class="small icon-btn" title="run backup now" aria-label="run backup now" @click=${this.run}>${icon('play')}</button>
+          <button class="small secondary icon-btn" title="list snapshots" aria-label="list snapshots" @click=${this.loadSnapshots}>${icon('backup')}</button>
+          <button class="small secondary icon-btn" title="forget and prune backups" aria-label="forget and prune backups" @click=${this.forget}>${icon('trash')}</button>
+          <button class="small secondary icon-btn" title="edit backup config" aria-label="edit backup config" @click=${this.startEdit}>${icon('settings')}</button>
           <span class="muted">${this.msg}</span>
         </div>
         ${this.editing
@@ -255,8 +256,8 @@ export class DdmBackupPanel extends LitElement {
                 <p class="muted">[{"name","program","args"?,"when"?}] — dump command output into the snapshot</p>
               </details>
               <div class="toolbar">
-                <button @click=${this.saveCfg}>save</button>
-                <button class="secondary" @click=${() => (this.editing = false)}>cancel</button>
+                <button class="icon-btn" title="save backup config" aria-label="save backup config" @click=${this.saveCfg}>${icon('save')}</button>
+                <button class="secondary icon-btn" title="cancel" aria-label="cancel" @click=${() => (this.editing = false)}>${icon('x')}</button>
               </div>
             </div>`
           : ''}
@@ -323,12 +324,12 @@ export class DdmBackupPanel extends LitElement {
                     <p class="muted">{"AWS_ACCESS_KEY_ID":"***"} — values *** or empty keep the stored value, null removes the key</p>
                     <p class="muted">empty retention = keep everything; *** keeps stored secrets — re-provision services to apply repository changes</p>
                     <div class="toolbar">
-                      <button @click=${this.saveGlobal}>save</button>
-                      <button class="secondary" @click=${() => { this.gEditing = false; this.gMsg = ''; }}>cancel</button>
+                      <button class="icon-btn" title="save global backup settings" aria-label="save global backup settings" @click=${this.saveGlobal}>${icon('save')}</button>
+                      <button class="secondary icon-btn" title="cancel" aria-label="cancel" @click=${() => { this.gEditing = false; this.gMsg = ''; }}>${icon('x')}</button>
                     </div>
                   </div>`
                 : html`<div class="toolbar" style="margin-top:.4em">
-                    <button class="small secondary" @click=${this.openGlobal}>edit global settings</button>
+                    <button class="small secondary icon-btn" title="edit global backup settings" aria-label="edit global backup settings" @click=${this.openGlobal}>${icon('settings')}</button>
                     <span class="muted">${this.gMsg}</span>
                   </div>`}
             </details>`
@@ -344,8 +345,9 @@ export class DdmBackupPanel extends LitElement {
               <tbody>${this.filteredSnapshots.map(
                 (s: any) => html`<tr><td class="muted">${s.short_id || s.id}</td>
                   <td class="muted">${s.time}</td>
-                  <td><button class="small secondary"
-                    @click=${() => this.restore(s.short_id || s.id)}>restore</button></td></tr>`,
+                  <td><button class="small secondary icon-btn"
+                    title="restore ${s.short_id || s.id}" aria-label="restore ${s.short_id || s.id}"
+                    @click=${() => this.restore(s.short_id || s.id)}>${icon('restore')}</button></td></tr>`,
               )}${!this.filteredSnapshots.length
                 ? html`<tr><td colspan="3" class="muted">no snapshots match the filter</td></tr>`
                 : ''}</tbody></table>`

@@ -7,6 +7,7 @@ import {
 import { createPasskeyCredential, passkeySupported } from '../passkeys';
 import { ddmConfirm } from '../dialog';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 
 const OPS: { id: string; label: string }[] = [
   { id: 'read', label: 'read (status, files, configs)' },
@@ -421,15 +422,15 @@ PY`;
                 <td>${p.name || 'passkey'}</td>
                 <td class="muted">${p.created_at ? new Date(p.created_at * 1000).toLocaleString() : '—'}</td>
                 <td class="muted"><code>${String(p.id ?? '').slice(0, 18)}…</code></td>
-                <td><button class="small danger" @click=${() => this.deletePasskey(p.id)}>remove</button></td>
+                <td><button class="small danger icon-btn" title="remove passkey" aria-label="remove passkey" @click=${() => this.deletePasskey(p.id)}>${icon('trash')}</button></td>
               </tr>`)}</tbody></table>`
           : html`<p class="muted">no passkeys registered yet</p>`}
         <div class="row">
           <input style="width:16em" maxlength="80" placeholder="passkey label (e.g. laptop)"
             .value=${this.passkeyName}
             @input=${(e: Event) => (this.passkeyName = (e.target as HTMLInputElement).value)}>
-          <button class="small" ?disabled=${this.passkeyBusy || !passkeySupported()} @click=${this.registerPasskey}>
-            ${this.passkeyBusy ? '…' : 'register passkey'}</button>
+          <button class="small icon-btn" ?disabled=${this.passkeyBusy || !passkeySupported()} title="register passkey" aria-label="register passkey" @click=${this.registerPasskey}>
+            ${icon('key')}${this.passkeyBusy ? '…' : 'register'}</button>
           ${!passkeySupported() ? html`<span class="muted">not supported by this browser/context</span>` : ''}
         </div>
       </div>
@@ -605,7 +606,7 @@ PY`;
             stay denied. Default off.</p>
         </fieldset>
 
-        <button @click=${this.generate}>generate token</button>
+        <button class="icon-btn" title="generate token" aria-label="generate token" @click=${this.generate}>${icon('key')}</button>
       </div>
 
       ${this.issued
@@ -616,9 +617,11 @@ PY`;
               <p class="muted">activation token id:</p>
               <textarea class="token-out" readonly rows="2">${this.issued.token_id ?? ''}</textarea>
               <div class="toolbar">
-                <button class="small" @click=${() => this.copy(this.issued!.token_id ?? '')}>copy token id</button>
-                <button class="small secondary" @click=${() => this.copy(this.keyActivationExample(this.issued!.token_id ?? ''))}>
-                  copy activation example</button>
+                <button class="small icon-btn" title="copy token id" aria-label="copy token id" @click=${() => this.copy(this.issued!.token_id ?? '')}>${icon('copy')}</button>
+                <button class="small secondary icon-btn" title="copy activation example" aria-label="copy activation example"
+                  @click=${() => this.copy(this.keyActivationExample(this.issued!.token_id ?? ''))}>
+                  ${icon('copy')}
+                </button>
               </div>
               <p class="muted">to use it, request a challenge and sign the decoded challenge bytes with the matching private key:</p>
               <pre>${this.keyActivationExample(this.issued.token_id ?? '')}</pre>
@@ -627,13 +630,19 @@ PY`;
               <h3>token <span class="muted">expires ${new Date(this.issued.expires_at * 1000).toLocaleString()}</span></h3>
               <textarea class="token-out" readonly rows="3">${this.issued.token}</textarea>
               <div class="toolbar">
-                <button class="small" @click=${() => this.copy(this.issued!.token)}>copy token</button>
-                <button class="small secondary" @click=${() => this.copy(this.clientConfig(this.issued!.token))}>
-                  copy MCP client config</button>
-                <button class="small secondary" @click=${() => this.copy(this.restExample(this.issued!.token))}>
-                  copy REST example</button>
-                <button class="small secondary" @click=${() => this.copy(this.agentPrompt(this.issued!.token, this.issued!.expires_at))}>
-                  copy agent prompt</button>
+                <button class="small icon-btn" title="copy token" aria-label="copy token" @click=${() => this.copy(this.issued!.token)}>${icon('copy')}</button>
+                <button class="small secondary icon-btn" title="copy MCP client config" aria-label="copy MCP client config"
+                  @click=${() => this.copy(this.clientConfig(this.issued!.token))}>
+                  ${icon('copy')}
+                </button>
+                <button class="small secondary icon-btn" title="copy REST example" aria-label="copy REST example"
+                  @click=${() => this.copy(this.restExample(this.issued!.token))}>
+                  ${icon('copy')}
+                </button>
+                <button class="small secondary icon-btn" title="copy agent prompt" aria-label="copy agent prompt"
+                  @click=${() => this.copy(this.agentPrompt(this.issued!.token, this.issued!.expires_at))}>
+                  ${icon('copy')}
+                </button>
               </div>
               <p class="muted">agent prompt — paste into your agent's instructions:</p>
               <pre>${this.agentPrompt(this.issued.token, this.issued.expires_at)}</pre>
@@ -659,7 +668,10 @@ PY`;
             <tbody>${this.filteredTokens.map(
               (t) => html`<tr>
                 <td>${!t.revoked && t.exp * 1000 > Date.now()
-                  ? html`<button class="small danger" @click=${() => this.revoke(t.jti)}>${t.kind === 'session' ? 'sign out' : 'revoke'}</button>`
+                  ? html`<button class="small danger icon-btn"
+                      title=${t.kind === 'session' ? 'sign out session' : 'revoke token'}
+                      aria-label=${t.kind === 'session' ? 'sign out session' : 'revoke token'}
+                      @click=${() => this.revoke(t.jti)}>${icon('logout')}</button>`
                   : ''}</td>
                 <td><span class="badge ${t.kind === 'session' ? 'muted' : ''}">${t.kind || 'token'}</span></td>
                 <td>${t.name ?? html`<span class="muted">—</span>`}</td>

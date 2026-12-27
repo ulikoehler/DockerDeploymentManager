@@ -2,6 +2,7 @@ import { LitElement, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { apiCreateService, apiTemplates } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 
 @customElement('ddm-create')
 export class DdmCreate extends LitElement {
@@ -87,8 +88,8 @@ export class DdmCreate extends LitElement {
           @change=${(e: any) => (this.start = e.target.checked)}> start now</label>
 
         <div class="toolbar">
-          <button @click=${this.submit} ?disabled=${!this.name}>create</button>
-          <a href="#/"><button class="secondary">cancel</button></a>
+          <button class="icon-btn" ?disabled=${!this.name} title="create service" aria-label="create service" @click=${this.submit}>${icon('container')}</button>
+          <a href="#/"><button class="secondary icon-btn" title="cancel" aria-label="cancel">${icon('x')}</button></a>
           <span class="error">${this.msg}</span>
         </div>
       </div>

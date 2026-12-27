@@ -5,6 +5,7 @@ import { apiExecutions, apiExecution, apiExecutionCancel, wsTicketUrl } from '..
 import { ansiToHtml } from '../ansi';
 import { timeAgo } from '../time';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 
 /** Execution history — every async action (service ops, backups, commands,
  *  git syncs) lands here. Click a row to replay its captured output. */
@@ -182,11 +183,11 @@ export class DdmExecutions extends LitElement {
               ${this.selected.finished_at ? `→ ${this.fmt(this.selected.finished_at)}` : '→ running'}</span>
               <span style="flex:1"></span>
               ${this.running(this.selected)
-                ? html`<button class="small danger" @click=${() => this.cancel(this.selected.id)}>cancel</button>`
+                ? html`<button class="small danger icon-btn" title="cancel execution" aria-label="cancel execution" @click=${() => this.cancel(this.selected.id)}>${icon('stop')}</button>`
                 : ''}
-              <button class="small secondary" @click=${this.copyOutput}>copy output</button>
-              <button class="small secondary"
-                @click=${() => { this.output = ''; this.ws?.close(); this.selected = null; }}>close</button>
+              <button class="small secondary icon-btn" title="copy output" aria-label="copy output" @click=${this.copyOutput}>${icon('copy')}</button>
+              <button class="small secondary icon-btn" title="close execution" aria-label="close execution"
+                @click=${() => { this.output = ''; this.ws?.close(); this.selected = null; }}>${icon('x')}</button>
             </h3>
             <p class="muted" style="margin:.2em 0 .6em">
               user <b>${this.selected.user}</b>

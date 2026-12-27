@@ -2,6 +2,7 @@ import { LitElement, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { apiServices, apiAction, ServiceSummary } from '../api';
 import { sharedStyles } from '../styles';
+import { icon, type IconName } from '../icons';
 
 @customElement('ddm-service-list')
 export class DdmServiceList extends LitElement {
@@ -106,13 +107,20 @@ export class DdmServiceList extends LitElement {
     return html`<span class="badge muted">unmonitored</span>`;
   }
 
+  private actionIcon(action: string): IconName {
+    if (action === 'update') return 'git-pull';
+    if (action === 'restart') return 'refresh';
+    if (action === 'down') return 'stop';
+    return 'play';
+  }
+
   render() {
     const rows = this.filtered();
     return html`
       <div class="row">
         <h2>Services</h2>
         <span class="spacer" style="flex:1"></span>
-        <a href="#/create"><button>+ new service</button></a>
+        <a href="#/create"><button class="icon-btn" title="new service" aria-label="new service">${icon('plus')}</button></a>
       </div>
       <div class="row" style="margin-bottom:.5em">
         <input placeholder="filter by name, description or container…"
@@ -161,9 +169,10 @@ export class DdmServiceList extends LitElement {
               <tr>
                 <td>
                   <a href="#/service/${s.name}" style="color:var(--link)">${s.name}</a>
-                  <button class="small secondary" style="padding:.1em .4em;margin-left:.3em"
+                  <button class="small secondary icon-btn" style="padding:.1em .35em;margin-left:.3em"
                     title=${this.favs.has(s.name) ? 'remove from favorites' : 'add to favorites'}
-                    @click=${(e: Event) => this.toggleFav(s.name, e)}>${this.favs.has(s.name) ? '★' : '☆'}</button>
+                    aria-label=${this.favs.has(s.name) ? 'remove from favorites' : 'add to favorites'}
+                    @click=${(e: Event) => this.toggleFav(s.name, e)}>${icon(this.favs.has(s.name) ? 'star-filled' : 'star')}</button>
                   <div class="muted">${s.description}</div>
                 </td>
                 <td>
@@ -180,9 +189,11 @@ export class DdmServiceList extends LitElement {
                 <td>${this.unitBadge(s)}</td>
                 <td>${this.monBadge(s)}</td>
                 <td>
-                  <button class="small" @click=${() => this.act(s.name, 'update')}>update</button>
-                  <button class="small secondary" @click=${() => this.act(s.name, 'restart')}>restart</button>
-                  <button class="small secondary" @click=${() => this.act(s.name, 'down')}>down</button>
+                  ${['update', 'restart', 'down'].map(
+                    (a) => html`<button class="small ${a === 'update' ? '' : 'secondary'} icon-btn"
+                      title=${a} aria-label=${`${a} ${s.name}`}
+                      @click=${() => this.act(s.name, a)}>${icon(this.actionIcon(a))}</button>`,
+                  )}
                 </td>
               </tr>
             `,

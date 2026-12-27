@@ -12,6 +12,7 @@ import {
   apiWebdavStatus,
 } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 import { acquireDirty } from '../dirty';
 import { ddmConfirm, ddmPrompt } from '../dialog';
 import './ddm-code-editor';
@@ -244,13 +245,13 @@ export class DdmFiles extends LitElement {
                     <td>
                       <a href="#" style="color:var(--link);text-decoration:none"
                         @click=${(ev: Event) => { ev.preventDefault(); this.browse(child); }}>
-                        ${e.kind === 'dir' ? '📁 ' : ''}${e.name}</a>
+                        ${e.kind === 'dir' ? icon('folder') : icon('file')}${e.name}</a>
                     </td>
                     <td class="muted">${e.kind}</td>
                     <td class="muted">${e.size}</td>
                     <td class="row">
-                      <button class="small secondary" @click=${() => this.mv(child)}>rename</button>
-                      <button class="small danger" @click=${() => this.del(child)}>delete</button>
+                      <button class="small secondary icon-btn" title="rename ${e.name}" aria-label="rename ${e.name}" @click=${() => this.mv(child)}>${icon('edit')}</button>
+                      <button class="small danger icon-btn" title="delete ${e.name}" aria-label="delete ${e.name}" @click=${() => this.del(child)}>${icon('trash')}</button>
                     </td>
                   </tr>`;
                 })}
@@ -261,9 +262,9 @@ export class DdmFiles extends LitElement {
               <div class="row" style="margin-top:.5em">
                 <input placeholder="name" .value=${this.newName}
                   @input=${(e: any) => (this.newName = e.target.value)} />
-                <button class="small secondary" @click=${this.mkdir}>mkdir</button>
-                <button class="small secondary" @click=${this.newFile}>new file</button>
-                <button class="small secondary" @click=${this.pickUpload}>upload…</button>
+                <button class="small secondary icon-btn" title="create directory" aria-label="create directory" @click=${this.mkdir}>${icon('folder')}</button>
+                <button class="small secondary icon-btn" title="create file" aria-label="create file" @click=${this.newFile}>${icon('file')}</button>
+                <button class="small secondary icon-btn" title="upload file" aria-label="upload file" @click=${this.pickUpload}>${icon('upload')}</button>
               </div>`
           : html`
               ${this.imgUrl
@@ -277,16 +278,16 @@ export class DdmFiles extends LitElement {
                     <ddm-code-editor .value=${this.content} lang=${this.langFor(this.path)} height="24rem"
                       @change=${(e: any) => { this.content = e.detail.value; this.dirty = true; }}></ddm-code-editor>
                     <div class="row" style="margin-top:.4em">
-                      <button ?disabled=${!this.dirty} @click=${this.saveFile}>save</button>
-                      <button class="small secondary" @click=${this.download}>download</button>
-                      <button class="small secondary" @click=${this.pickUpload}>replace…</button>
+                      <button class="icon-btn" ?disabled=${!this.dirty} title="save file" aria-label="save file" @click=${this.saveFile}>${icon('save')}</button>
+                      <button class="small secondary icon-btn" title="download file" aria-label="download file" @click=${this.download}>${icon('download')}</button>
+                      <button class="small secondary icon-btn" title="replace file" aria-label="replace file" @click=${this.pickUpload}>${icon('upload')}</button>
                       ${n.truncated ? html`<span class="muted">(file truncated at 512 KiB)</span>` : ''}
                       <span class="muted">${n.size} bytes</span>
                     </div>`
                 : html`<div class="row">
                     <p class="muted" style="margin:0">${kind === 'binary' ? `binary file (${n.size} bytes)` : ''}</p>
-                    <button class="small secondary" @click=${this.download}>download</button>
-                    <button class="small secondary" @click=${this.pickUpload}>replace…</button>
+                    <button class="small secondary icon-btn" title="download file" aria-label="download file" @click=${this.download}>${icon('download')}</button>
+                    <button class="small secondary icon-btn" title="replace file" aria-label="replace file" @click=${this.pickUpload}>${icon('upload')}</button>
                   </div>`}
               ${this.msg ? html`<p class="muted">${this.msg}</p>` : ''}
             `}

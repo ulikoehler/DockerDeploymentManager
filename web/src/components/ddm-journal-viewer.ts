@@ -4,6 +4,7 @@ import { unsafeHTML } from 'lit/directives/unsafe-html.js';
 import { wsTicketUrl, apiJournal, apiJournalUnits, journalDownloadUrl, getToken } from '../api';
 import { ansiToHtml } from '../ansi';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 
 interface Line { unit: string; stream: string; text: string }
 
@@ -150,12 +151,13 @@ export class DdmJournalViewer extends LitElement {
         <label class="muted">tail
           <input type="number" style="width:5em" .value=${String(this.tail)}
             @input=${(e: any) => (this.tail = +e.target.value || 0)}></label>
-        <button class="small secondary" @click=${this.loadSnapshot}>snapshot</button>
-        <button class="small secondary" @click=${this.download}>download</button>
-        <button class="small secondary" @click=${() => { this.follow = true; this.startFollow(); }}>
-          follow
+        <button class="small icon-btn" title="load journal snapshot" aria-label="load journal snapshot" @click=${this.loadSnapshot}>${icon('file-text')}</button>
+        <button class="small secondary icon-btn" title="download journal" aria-label="download journal" @click=${this.download}>${icon('download')}</button>
+        <button class="small secondary icon-btn" title="follow journal" aria-label="follow journal"
+          @click=${() => { this.follow = true; this.startFollow(); }}>
+          ${icon('play')}
         </button>
-        <button class="small secondary" @click=${this.stop}>stop</button>
+        <button class="small secondary icon-btn" title="stop following" aria-label="stop following" @click=${this.stop}>${icon('stop')}</button>
       </div>
       ${this.error ? html`<p class="error">${this.error}</p>` : ''}
       ${this.snapshot

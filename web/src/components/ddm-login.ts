@@ -5,6 +5,7 @@ import {
   apiPasskeyLoginStart, apiPasskeyLoginFinish,
 } from '../api';
 import { getPasskeyAssertion, passkeySupported } from '../passkeys';
+import { icon } from '../icons';
 
 // The login form deliberately renders in light DOM (see createRenderRoot):
 // many password managers and browser autofill implementations do not scan
@@ -58,11 +59,13 @@ const LOGIN_CSS = `
   }
   ddm-login button {
     width: 100%; margin-top: 0.8em; padding: 0.6em 0; font-size: 0.95em;
+    display: inline-flex; align-items: center; justify-content: center; gap: 0.45em;
     background: linear-gradient(135deg, rgba(99, 144, 255, 0.92), rgba(139, 92, 246, 0.92));
     color: #fff; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 10px;
     cursor: pointer; font-weight: 550; font-family: inherit;
     box-shadow: 0 4px 16px rgba(88, 116, 246, 0.28), inset 0 1px 0 rgba(255,255,255,.18);
   }
+  ddm-login .ddm-icon { width: 1.05em; height: 1.05em; flex: none; vertical-align: -0.13em; }
   ddm-login button.secondary {
     background: rgba(255, 255, 255, 0.07); border-color: rgba(255,255,255,.12);
     box-shadow: inset 0 1px 0 rgba(255,255,255,.07);
@@ -201,7 +204,7 @@ export class DdmLogin extends LitElement {
             <label class="field"><span>confirm password</span>
               <input id="ddm-setup-confirm" name="confirm" type="password" autocomplete="new-password" required>
             </label>
-            <button ?disabled=${this.busy}>${this.busy ? '…' : 'Create admin & sign in'}</button>
+            <button ?disabled=${this.busy}>${icon('user-plus')}${this.busy ? '…' : 'Create admin & sign in'}</button>
           </form>
           ${this.error ? html`<p class="error">${this.error}</p>` : ''}
         </div>
@@ -217,7 +220,7 @@ export class DdmLogin extends LitElement {
               <label class="field"><span>access token</span>
                 <input name="token" autocomplete="off" required>
               </label>
-              <button ?disabled=${this.busy}>${this.busy ? '…' : 'Sign in with token'}</button>
+              <button ?disabled=${this.busy}>${icon('key')}${this.busy ? '…' : 'Sign in with token'}</button>
             </form>
             <p class="sub" style="margin-top:0.8em">
               <a href="#" @click=${(e: Event) => { e.preventDefault(); this.useToken = false; this.error = ''; }}>← username &amp; password</a>
@@ -230,9 +233,9 @@ export class DdmLogin extends LitElement {
               <label class="field"><span>password</span>
                 <input id="ddm-login-password" name="password" type="password" autocomplete="current-password" required>
               </label>
-              <button ?disabled=${this.busy}>${this.busy ? '…' : 'Login'}</button>
+              <button ?disabled=${this.busy}>${icon('users')}${this.busy ? '…' : 'Login'}</button>
               ${passkeySupported()
-                ? html`<button type="button" class="secondary" ?disabled=${this.busy} @click=${this.passkeyLogin}>Sign in with passkey</button>`
+                ? html`<button type="button" class="secondary" ?disabled=${this.busy} @click=${this.passkeyLogin}>${icon('key')}Sign in with passkey</button>`
                 : ''}
             </form>
             <p class="sub" style="margin-top:0.8em">

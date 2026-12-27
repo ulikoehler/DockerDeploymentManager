@@ -5,6 +5,7 @@ import {
   apiGitopsConfig, apiPutGitopsConfig,
 } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 import './ddm-code-editor';
 
 interface GitsyncStatus {
@@ -158,16 +159,16 @@ export class DdmGitopsPanel extends LitElement {
             ${this.admin
               ? html`
                 <div class="toolbar">
-                  <button class="small secondary" ?disabled=${this.busy}
-                    @click=${() => this.act(apiGitopsSync)}>sync now</button>
+                  <button class="small secondary icon-btn" ?disabled=${this.busy}
+                    title="sync GitOps now" aria-label="sync GitOps now" @click=${() => this.act(apiGitopsSync)}>${icon('gitops')}</button>
                   ${s.push_changes
-                    ? html`<button class="small secondary" ?disabled=${this.busy}
-                        @click=${() => this.act(apiGitopsPush)}>push local changes</button>`
+                    ? html`<button class="small secondary icon-btn" ?disabled=${this.busy}
+                        title="push local changes" aria-label="push local changes" @click=${() => this.act(apiGitopsPush)}>${icon('upload')}</button>`
                     : ''}
                   <span style="flex:1"></span>
                   ${!this.editing
-                    ? html`<button class="small" @click=${this.startEdit}>configure</button>`
-                    : html`<button class="small secondary" @click=${() => (this.editing = false)}>cancel</button>`}
+                    ? html`<button class="small icon-btn" title="configure GitOps" aria-label="configure GitOps" @click=${this.startEdit}>${icon('settings')}</button>`
+                    : html`<button class="small secondary icon-btn" title="cancel" aria-label="cancel" @click=${() => (this.editing = false)}>${icon('x')}</button>`}
                 </div>`
               : ''}
           </div>
@@ -200,7 +201,7 @@ export class DdmGitopsPanel extends LitElement {
                 <ddm-code-editor .value=${this.targetsJson} lang="json" height="10rem"
                   @change=${(e: any) => (this.targetsJson = e.detail.value)}></ddm-code-editor>
                 <div class="toolbar">
-                  <button @click=${this.saveCfg}>save</button>
+                  <button class="icon-btn" title="save GitOps config" aria-label="save GitOps config" @click=${this.saveCfg}>${icon('save')}</button>
                   <span class="muted">secrets marked *** keep their stored value</span>
                 </div>
               </div>`

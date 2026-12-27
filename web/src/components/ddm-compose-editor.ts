@@ -2,6 +2,7 @@ import { LitElement, html, css } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { apiGetCompose, apiPutCompose, apiPolicy } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 import { acquireDirty } from '../dirty';
 import './ddm-code-editor';
 
@@ -88,9 +89,9 @@ export class DdmComposeEditor extends LitElement {
           )}</ul>`
         : ''}
       <div class="toolbar">
-        <button @click=${() => this.save(false)}>save</button>
-        <button class="secondary" @click=${() => this.save(true)}>save &amp; recreate</button>
-        <button class="secondary" @click=${this.load}>reload</button>
+        <button class="icon-btn" title="save compose" aria-label="save compose" @click=${() => this.save(false)}>${icon('save')}</button>
+        <button class="secondary icon-btn" title="save and recreate" aria-label="save and recreate" @click=${() => this.save(true)}>${icon('refresh')}</button>
+        <button class="secondary icon-btn" title="reload compose" aria-label="reload compose" @click=${this.load}>${icon('download')}</button>
         <span class="${this.msg === 'saved' ? 'ok-text' : 'error'}">${this.msg}</span>
       </div>
     `;

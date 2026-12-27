@@ -2,6 +2,7 @@ import { LitElement, html, css, PropertyValues } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { apiService, apiAction, apiCheckUnit, apiDeleteService, apiExecContainer, apiExecutions, apiBackupCheck, apiPutMeta, wsTicketUrl } from '../api';
 import { sharedStyles } from '../styles';
+import { icon, type IconName } from '../icons';
 import { ddmConfirm, ddmPrompt } from '../dialog';
 import './ddm-log-viewer';
 import './ddm-journal-viewer';
@@ -35,6 +36,8 @@ export class DdmServiceDetail extends LitElement {
         border-color: var(--glass-border);
         box-shadow: inset 0 1px 0 var(--glass-hi);
       }
+      .tabs button { display: inline-flex; align-items: center; gap: 0.35em; }
+      .tabs button .ddm-icon { width: 0.9em; height: 0.9em; }
     `,
   ];
 
@@ -191,9 +194,32 @@ export class DdmServiceDetail extends LitElement {
     }
   }
 
+  private actionIcon(action: string): IconName {
+    if (action === 'update') return 'git-pull';
+    if (action === 'pull') return 'download';
+    if (action === 'up') return 'play';
+    if (action === 'down') return 'stop';
+    if (action === 'restart') return 'refresh';
+    if (action === 'enable') return 'power';
+    if (action === 'disable') return 'power-off';
+    return 'play';
+  }
+
+  private tabIcon(id: string): IconName {
+    if (id === 'logs') return 'file-text';
+    if (id === 'journal') return 'book';
+    if (id === 'compose') return 'code';
+    if (id === 'files') return 'folder';
+    if (id === 'git') return 'branch';
+    if (id === 'unit') return 'settings';
+    if (id === 'backup') return 'backup';
+    if (id === 'monitoring') return 'activity';
+    return 'layout';
+  }
+
   private tabBtn(id: string, label: string) {
     return html`<button class="${this.tab === id ? 'active' : ''}"
-      @click=${() => { this.tab = id; }}>${label}</button>`;
+      @click=${() => { this.tab = id; }}>${icon(this.tabIcon(id))}${label}</button>`;
   }
 
   render() {
@@ -202,17 +228,17 @@ export class DdmServiceDetail extends LitElement {
     const d = this.detail;
     return html`
       <div class="row">
-        <h2><a href="#/" style="color:var(--link);text-decoration:none">←</a> ${d.name}</h2>
+        <h2><a href="#/" style="color:var(--link);text-decoration:none" title="back to services" aria-label="back to services">${icon('arrow-left')}</a> ${d.name}</h2>
         <span class="muted">${d.meta?.description || ''}</span>
-        <button class="small secondary" title="edit description"
-          @click=${() => this.editDescription()}>✎</button>
+        <button class="small secondary icon-btn" title="edit description" aria-label="edit description"
+          @click=${() => this.editDescription()}>${icon('edit')}</button>
         <span style="flex:1"></span>
-        <button class="danger small" @click=${this.removeService}>delete</button>
+        <button class="danger small icon-btn" title="delete service" aria-label="delete service" @click=${this.removeService}>${icon('trash')}</button>
       </div>
       <div class="toolbar">
         ${['update', 'pull', 'up', 'down', 'restart', 'enable', 'disable'].map(
-          (a) => html`<button class="small ${a === 'down' ? 'danger' : 'secondary'}"
-            @click=${() => this.act(a)}>${a}</button>`,
+          (a) => html`<button class="small ${a === 'down' || a === 'disable' ? 'danger' : a === 'update' || a === 'up' ? '' : 'secondary'} icon-btn"
+            title=${a} aria-label=${`${a} ${d.name}`} @click=${() => this.act(a)}>${icon(this.actionIcon(a))}</button>`,
         )}
       </div>
       <div class="tabs">
@@ -285,7 +311,7 @@ export class DdmServiceDetail extends LitElement {
                 <td>${c.name}</td><td>${c.service}</td>
                 <td><span class="${c.state === 'running' ? 'ok-text' : 'error'}">${c.state}</span></td>
                 <td class="muted">${c.status}</td>
-                <td><button class="small" @click=${() => this.openExec(c)}>exec</button></td>
+                <td><button class="small icon-btn" title="exec in ${c.name}" aria-label="exec in ${c.name}" @click=${() => this.openExec(c)}>${icon('terminal')}</button></td>
               </tr>`,
             )}
           </tbody>
@@ -298,8 +324,8 @@ export class DdmServiceDetail extends LitElement {
               <input style="flex:1" placeholder="command (sh -c)" .value=${this.execCmd}
                 @input=${(e: any) => (this.execCmd = e.target.value)}
                 @keydown=${(e: any) => e.key === 'Enter' && this.runExec()}>
-              <button class="small" ?disabled=${this.execRunning} @click=${this.runExec}>run</button>
-              <button class="small secondary" @click=${() => (this.execTarget = null)}>close</button>
+              <button class="small icon-btn" ?disabled=${this.execRunning} title="run command" aria-label="run command" @click=${this.runExec}>${icon('play')}</button>
+              <button class="small secondary icon-btn" title="close" aria-label="close" @click=${() => (this.execTarget = null)}>${icon('x')}</button>
             </div>
             <pre class="log-view" style="min-height:6em">${this.execOutput}</pre>
           </div>`

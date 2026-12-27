@@ -65,6 +65,25 @@ export const sharedStyles = css`
   }
   button.secondary:hover { background: rgba(255, 255, 255, 0.13); filter: none; }
   button.small { padding: 0.2em 0.7em; font-size: 0.78em; border-radius: 8px; }
+  .ddm-icon {
+    display: inline-block;
+    width: 1em;
+    height: 1em;
+    flex: none;
+    vertical-align: -0.13em;
+  }
+  button.icon-btn,
+  a.icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35em;
+    min-width: 2.1em;
+    padding-left: 0.55em;
+    padding-right: 0.55em;
+  }
+  button.icon-btn .ddm-icon,
+  a.icon-btn .ddm-icon { width: 1.05em; height: 1.05em; }
   button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
   button:focus-visible,
   input:focus-visible,

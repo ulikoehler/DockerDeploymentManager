@@ -5,6 +5,7 @@ import {
   apiUpdateUser, apiUserEffective, apiLogoutAll, apiMe, UserView,
 } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 import { ddmConfirm, ddmPrompt } from '../dialog';
 
 const FEATURE_LABELS: Record<string, string> = {
@@ -190,7 +191,7 @@ export class DdmUsers extends LitElement {
           <div class="toolbar" style="justify-content:flex-end">
             <input placeholder="filter users…" style="flex:1;min-width:8em"
               .value=${this.query} @input=${(e: any) => (this.query = e.target.value)}>
-            <button class="small danger" @click=${this.logoutAll}>logout all sessions</button>
+            <button class="small danger icon-btn" title="log out all sessions" aria-label="log out all sessions" @click=${this.logoutAll}>${icon('logout')}</button>
           </div>
           <table>
             <thead><tr><th>name</th><th>roles</th><th></th></tr></thead>
@@ -201,8 +202,8 @@ export class DdmUsers extends LitElement {
                     style="color:var(--link)">${x.name}</a></td>
                   <td class="muted">${x.roles.join(', ')}</td>
                   <td>
-                    <button class="small secondary" @click=${() => this.changePw(x.name)}>pw</button>
-                    <button class="small danger" @click=${() => this.removeUser(x.name)}>×</button>
+                    <button class="small secondary icon-btn" title="change password" aria-label="change password" @click=${() => this.changePw(x.name)}>${icon('key')}</button>
+                    <button class="small danger icon-btn" title="delete user" aria-label="delete user" @click=${() => this.removeUser(x.name)}>${icon('trash')}</button>
                   </td>
                 </tr>`,
               )}
@@ -218,7 +219,7 @@ export class DdmUsers extends LitElement {
                 <option value="operator">operator</option>
                 <option value="admin">admin</option>
               </select>
-              <button>add</button>
+              <button class="icon-btn" title="add user" aria-label="add user">${icon('user-plus')}</button>
             </div>
           </form>
         </div>
@@ -227,9 +228,9 @@ export class DdmUsers extends LitElement {
               <h3>${u.name}</h3>
               <div class="row"><span class="muted">roles:</span>
                 <input .value=${u.roles.join(',')} id="roles-in">
-                <button class="small" @click=${() =>
+                <button class="small icon-btn" title="save roles" aria-label="save roles" @click=${() =>
                   this.saveRoles(u, (this.shadowRoot!.getElementById('roles-in') as HTMLInputElement).value)
-                }>save</button>
+                }>${icon('save')}</button>
               </div>
               <div class="row"><span class="muted">compose policy:</span>
                 <select id="policy-sel">
@@ -238,9 +239,9 @@ export class DdmUsers extends LitElement {
                     (p) => html`<option value=${p} ?selected=${u.compose_policy === p}>${p}</option>`,
                   )}
                 </select>
-                <button class="small" @click=${() =>
+                <button class="small icon-btn" title="save compose policy" aria-label="save compose policy" @click=${() =>
                   this.savePolicy(u, (this.shadowRoot!.getElementById('policy-sel') as HTMLSelectElement).value)
-                }>save</button>
+                }>${icon('save')}</button>
               </div>
               <h4>Features <span class="muted">(ignored for admin)</span></h4>
               <div class="checks" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:.2em">
@@ -275,9 +276,9 @@ export class DdmUsers extends LitElement {
               <textarea style="width:100%;min-height:8em" id="access-ta"
                 placeholder="deny exact:core&#10;allow glob:web-*&#10;allow regex:^stg-[0-9]+$">${this.accessText(u)}</textarea>
               <div class="toolbar">
-                <button class="small" @click=${() =>
+                <button class="small icon-btn" title="save access rules" aria-label="save access rules" @click=${() =>
                   this.saveAccess(u, (this.shadowRoot!.getElementById('access-ta') as HTMLTextAreaElement).value)
-                }>save rules</button>
+                }>${icon('save')}</button>
               </div>
             </div>`
           : html`<p class="muted">select a user</p>`}

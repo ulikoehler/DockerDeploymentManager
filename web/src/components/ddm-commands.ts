@@ -4,6 +4,7 @@ import {
   apiCommands, apiRunCommand, apiSectionsRaw, apiSectionsMut, apiMe, wsTicketUrl,
 } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 import { ddmConfirm } from '../dialog';
 
 const ARG_TYPES = ['value', 'variable', 'optional', 'conditional'];
@@ -260,11 +261,11 @@ export class DdmCommands extends LitElement {
         ${a.type === 'variable' || a.type === 'optional' ? html`<input placeholder="parameter name" .value=${a.name ?? a.variable ?? ''} @input=${(e: any) => set(a.type === 'optional' ? { variable: e.target.value } : { name: e.target.value })}>` : ''}
         ${a.type === 'optional' ? html`<input placeholder="flag (e.g. --verbose)" style="max-width:10em" .value=${a.flag ?? ''} @input=${(e: any) => set({ flag: e.target.value })}>` : ''}
         ${a.type === 'conditional' ? html`<input placeholder="variable" .value=${a.variable ?? ''} @input=${(e: any) => set({ variable: e.target.value })}>` : ''}
-        <button class="small danger" @click=${() => {
+        <button class="small danger icon-btn" title="remove arg" aria-label="remove arg" @click=${() => {
           const seq = [...this.itemDraft.command_sequence];
           seq[ci] = { ...seq[ci], args: seq[ci].args.filter((_: any, j: number) => j !== ai) };
           this.itemDraft = { ...this.itemDraft, command_sequence: seq };
-        }}>×</button>
+        }}>${icon('x')}</button>
       </div>
       ${a.type === 'conditional'
         ? html`<div class="arg-row" style="padding-left:1.5em">
@@ -301,9 +302,9 @@ export class DdmCommands extends LitElement {
         ${p.type === 'string' ? html`<input placeholder="placeholder" style="max-width:9em" .value=${p.placeholder ?? ''} @input=${(e: any) => set({ placeholder: e.target.value })}>` : ''}
         ${p.type === 'number' ? html`<input placeholder="min" style="max-width:4.5em" .value=${p.min ?? ''} @input=${(e: any) => set({ min: e.target.value })}>
           <input placeholder="max" style="max-width:4.5em" .value=${p.max ?? ''} @input=${(e: any) => set({ max: e.target.value })}>` : ''}
-        <button class="small danger" @click=${() => {
+        <button class="small danger icon-btn" title="remove parameter" aria-label="remove parameter" @click=${() => {
           this.itemDraft = { ...this.itemDraft, parameters: this.itemDraft.parameters.filter((_: any, j: number) => j !== pi) };
-        }}>×</button>
+        }}>${icon('x')}</button>
       </div>`;
   }
 
@@ -334,9 +335,9 @@ export class DdmCommands extends LitElement {
 
         <h4>Parameters</h4>
         ${d.parameters.map((_: any, i: number) => this.paramEditor(i))}
-        <button class="small secondary" @click=${() => {
+        <button class="small secondary icon-btn" title="add parameter" aria-label="add parameter" @click=${() => {
           this.itemDraft = { ...this.itemDraft, parameters: [...this.itemDraft.parameters, blankParam()] };
-        }}>+ parameter</button>
+        }}>${icon('plus')}</button>
 
         <h4>Command steps</h4>
         ${d.command_sequence.map((s: any, ci: number) => html`
@@ -349,25 +350,26 @@ export class DdmCommands extends LitElement {
                   seq[ci] = { ...seq[ci], program: e.target.value };
                   this.itemDraft = { ...this.itemDraft, command_sequence: seq };
                 }}>
-              <button class="small danger" ?disabled=${d.command_sequence.length <= 1}
+              <button class="small danger icon-btn" ?disabled=${d.command_sequence.length <= 1}
+                title="remove step" aria-label="remove step"
                 @click=${() => {
                   this.itemDraft = { ...this.itemDraft, command_sequence: this.itemDraft.command_sequence.filter((_: any, j: number) => j !== ci) };
-                }}>×</button>
+                }}>${icon('x')}</button>
             </div>
             ${s.args.map((_: any, ai: number) => this.argEditor(0, ci, ai))}
-            <button class="small secondary" @click=${() => {
+            <button class="small secondary icon-btn" title="add argument" aria-label="add argument" @click=${() => {
               const seq = [...this.itemDraft.command_sequence];
               seq[ci] = { ...seq[ci], args: [...seq[ci].args, blankArg()] };
               this.itemDraft = { ...this.itemDraft, command_sequence: seq };
-            }}>+ arg</button>
+            }}>${icon('plus')}</button>
           </div>`)}
-        <button class="small secondary" @click=${() => {
+        <button class="small secondary icon-btn" title="add step" aria-label="add step" @click=${() => {
           this.itemDraft = { ...this.itemDraft, command_sequence: [...this.itemDraft.command_sequence, blankStep()] };
-        }}>+ step</button>
+        }}>${icon('plus')}</button>
 
         <div class="toolbar" style="margin-top:.8em">
-          <button @click=${this.saveItem}>stage item</button>
-          <button class="secondary" @click=${() => { this.itemEdit = null; this.itemDraft = null; }}>cancel</button>
+          <button class="icon-btn" title="stage item" aria-label="stage item" @click=${this.saveItem}>${icon('save')}</button>
+          <button class="secondary icon-btn" title="cancel" aria-label="cancel" @click=${() => { this.itemEdit = null; this.itemDraft = null; }}>${icon('x')}</button>
         </div>
       </div>`;
   }
@@ -393,10 +395,10 @@ export class DdmCommands extends LitElement {
     return html`
       <h2>Commands
         ${this.isAdmin && !this.editing
-          ? html`<button class="small secondary" style="float:right" @click=${this.startEdit}>edit sections</button>`
+          ? html`<button class="small secondary icon-btn" style="float:right" title="edit command sections" aria-label="edit command sections" @click=${this.startEdit}>${icon('edit')}</button>`
           : ''}
         ${this.isAdmin && this.editing
-          ? html`<button class="small secondary" style="float:right" @click=${() => { this.editing = false; this.drafts = null; this.itemEdit = null; }}>done editing</button>`
+          ? html`<button class="small secondary icon-btn" style="float:right" title="done editing" aria-label="done editing" @click=${() => { this.editing = false; this.drafts = null; this.itemEdit = null; }}>${icon('check')}</button>`
           : ''}
       </h2>
       <div class="row" style="margin-bottom:.5em">
@@ -410,8 +412,9 @@ export class DdmCommands extends LitElement {
             ${s.items.map(
               (item: any) => html`
                 <div class="row" style="margin:0.4em 0">
-                  <button class="small" ?disabled=${this.running}
-                    @click=${() => this.run(s.index, item)}>${item.button_label || 'Run'}</button>
+                  <button class="small icon-btn" ?disabled=${this.running}
+                    title="run ${item.title}" aria-label="run ${item.title}"
+                    @click=${() => this.run(s.index, item)}>${icon('play')}${item.button_label || 'Run'}</button>
                   <span>${item.title}</span>
                   ${this.paramFields(item, s.index)}
                   <span class="muted">${item.description}</span>
@@ -437,9 +440,9 @@ export class DdmCommands extends LitElement {
                   <b>${s.title || `section ${si}`}</b>
                   <span class="muted">${(s.items ?? []).length} items</span>
                   <span style="flex:1"></span>
-                  <button class="small" @click=${() => { this.openItem(si, -1); }}>+ item</button>
-                  <button class="small" @click=${() => this.saveSection(si)}>save</button>
-                  <button class="small danger" @click=${() => this.deleteSection(si)}>delete</button>
+                  <button class="small icon-btn" title="add item" aria-label="add item" @click=${() => { this.openItem(si, -1); }}>${icon('plus')}</button>
+                  <button class="small icon-btn" title="save section" aria-label="save section" @click=${() => this.saveSection(si)}>${icon('save')}</button>
+                  <button class="small danger icon-btn" title="delete section" aria-label="delete section" @click=${() => this.deleteSection(si)}>${icon('trash')}</button>
                 </div>
                 ${(s.items ?? [])
                   .map((it: any, ii: number) => ({ it, ii }))
@@ -449,8 +452,8 @@ export class DdmCommands extends LitElement {
                     <div class="row" style="margin:.35em 0">
                       <span style="flex:1">${it.title}
                         <span class="muted">— ${(it.command_sequence ?? []).map((c: any) => c.program).join(' → ')}</span></span>
-                      <button class="small secondary" @click=${() => this.openItem(si, ii)}>edit</button>
-                      <button class="small danger" @click=${() => this.deleteItem(si, ii)}>×</button>
+                      <button class="small secondary icon-btn" title="edit item" aria-label="edit item" @click=${() => this.openItem(si, ii)}>${icon('edit')}</button>
+                      <button class="small danger icon-btn" title="delete item" aria-label="delete item" @click=${() => this.deleteItem(si, ii)}>${icon('trash')}</button>
                     </div>`,
                 )}
                 ${!(s.items ?? []).some((it: any) => this.itemMatch(it))
@@ -464,7 +467,7 @@ export class DdmCommands extends LitElement {
               <input placeholder="section title" style="flex:1" .value=${this.newSectionTitle}
                 @input=${(e: any) => (this.newSectionTitle = e.target.value)}
                 @keydown=${(e: any) => e.key === 'Enter' && this.addSection()}>
-              <button class="small" @click=${this.addSection}>add section</button>
+              <button class="small icon-btn" title="add section" aria-label="add section" @click=${this.addSection}>${icon('plus')}</button>
             </div>
           </div>`
         : ''}

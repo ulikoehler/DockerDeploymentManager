@@ -4,6 +4,7 @@ import { unsafeHTML } from 'lit/directives/unsafe-html.js';
 import { wsTicketUrl, apiLogs } from '../api';
 import { ansiToHtml } from '../ansi';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 
 interface Line { container: string; service: string; stream: string; text: string }
 
@@ -127,13 +128,15 @@ export class DdmLogViewer extends LitElement {
         </select>
         <input type="number" style="width:5em" .value=${String(this.tail)}
           @input=${(e: any) => (this.tail = +e.target.value)}>
-        <button class="small" @click=${this.loadSnapshot}>snapshot</button>
-        <button class="small secondary" @click=${this.download}>download</button>
-        <button class="small secondary" @click=${() => { this.follow = true; this.startFollow(); }}>
-          follow
+        <button class="small icon-btn" title="load snapshot" aria-label="load snapshot" @click=${this.loadSnapshot}>${icon('file-text')}</button>
+        <button class="small secondary icon-btn" title="download logs" aria-label="download logs" @click=${this.download}>${icon('download')}</button>
+        <button class="small secondary icon-btn" title="follow logs" aria-label="follow logs"
+          @click=${() => { this.follow = true; this.startFollow(); }}>
+          ${icon('play')}
         </button>
-        <button class="small secondary" @click=${() => { this.follow = false; this.wantStream = false; clearTimeout(this.retryTimer); this.ws?.close(); }}>
-          stop
+        <button class="small secondary icon-btn" title="stop following" aria-label="stop following"
+          @click=${() => { this.follow = false; this.wantStream = false; clearTimeout(this.retryTimer); this.ws?.close(); }}>
+          ${icon('stop')}
         </button>
       </div>
       <pre class="log-view">${this.lines.map(

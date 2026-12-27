@@ -2,6 +2,7 @@ import { LitElement, html, css } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { apiGetUnit, apiPutUnit, apiCheckUnit, apiRegenUnit } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 import { acquireDirty } from '../dirty';
 import './ddm-code-editor';
 
@@ -88,8 +89,8 @@ export class DdmUnitEditor extends LitElement {
   render() {
     return html`
       <div class="toolbar">
-        <button class="small secondary" @click=${this.runCheck}>check</button>
-        <button class="small secondary" @click=${this.regen}>regenerate</button>
+        <button class="small secondary icon-btn" title="check unit" aria-label="check unit" @click=${this.runCheck}>${icon('check')}</button>
+        <button class="small secondary icon-btn" title="regenerate unit" aria-label="regenerate unit" @click=${this.regen}>${icon('refresh')}</button>
         ${!this.exists ? html`<span class="badge warn">unit file missing</span>` : ''}
       </div>
       ${this.check?.issues?.length
@@ -102,8 +103,8 @@ export class DdmUnitEditor extends LitElement {
       <ddm-code-editor .value=${this.content} lang="text" height="40vh"
         @change=${(e: any) => { this.content = e.detail.value; this.dirty = true; }}></ddm-code-editor>
       <div class="toolbar">
-        <button @click=${() => this.save(false)}>save</button>
-        <button class="secondary" @click=${() => this.save(true)}>save &amp; restart</button>
+        <button class="icon-btn" title="save unit" aria-label="save unit" @click=${() => this.save(false)}>${icon('save')}</button>
+        <button class="secondary icon-btn" title="save and restart" aria-label="save and restart" @click=${() => this.save(true)}>${icon('refresh')}</button>
         <span class="${this.msg.includes('ed') ? 'ok-text' : 'error'}">${this.msg}</span>
       </div>
     `;

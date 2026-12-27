@@ -8,6 +8,7 @@ import {
   getToken,
 } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 
 interface ContainerRow {
   id: string;
@@ -152,13 +153,13 @@ export class DdmCfiles extends LitElement {
         </p>
         <div class="row" style="flex-wrap:wrap;gap:.5em;align-items:center">
           <span class="muted">source:</span>
-          <button class="small ${isContainer ? '' : 'secondary'}" @click=${() => this.setKind('container')}>container</button>
-          <button class="small ${!isContainer ? '' : 'secondary'}" @click=${() => this.setKind('volume')}>volume</button>
+          <button class="small icon-btn ${isContainer ? '' : 'secondary'}" title="container files" aria-label="container files" @click=${() => this.setKind('container')}>${icon('container')}container</button>
+          <button class="small icon-btn ${!isContainer ? '' : 'secondary'}" title="volume files" aria-label="volume files" @click=${() => this.setKind('volume')}>${icon('backup')}volume</button>
           <select .value=${this.target} @change=${(e: any) => (this.target = e.target.value)}>
             ${this.targetOptions()}
             ${!this.targetOptions().length ? html`<option value="">(none)</option>` : ''}
           </select>
-          <button class="small secondary" @click=${this.refresh}>refresh</button>
+          <button class="small secondary icon-btn" title="refresh targets" aria-label="refresh targets" @click=${this.refresh}>${icon('refresh')}</button>
         </div>
         <div class="row" style="flex-wrap:wrap;gap:.5em;align-items:center;margin-top:.5em">
           <input style="flex:1;min-width:16rem" placeholder=${pathHint}
@@ -171,8 +172,8 @@ export class DdmCfiles extends LitElement {
             <option value="tar">tar</option>
             <option value="targz">tar.gz</option>
           </select>
-          <button class="small secondary" ?disabled=${this.busy || !this.target}
-            @click=${this.download}>download</button>
+          <button class="small secondary icon-btn" ?disabled=${this.busy || !this.target}
+            title="download files" aria-label="download files" @click=${this.download}>${icon('download')}</button>
           <span style="width:1em"></span>
           <span class="muted">upload as</span>
           <select .value=${this.ulFormat} @change=${(e: any) => (this.ulFormat = e.target.value)}>
@@ -180,8 +181,8 @@ export class DdmCfiles extends LitElement {
             <option value="tar">tar archive</option>
             <option value="targz">tar.gz archive</option>
           </select>
-          <button class="small secondary" ?disabled=${this.busy || !this.target}
-            @click=${this.pickUpload}>upload…</button>
+          <button class="small secondary icon-btn" ?disabled=${this.busy || !this.target}
+            title="upload files" aria-label="upload files" @click=${this.pickUpload}>${icon('upload')}</button>
         </div>
         ${this.msg ? html`<p class="muted" style="margin-top:.5em">${this.msg}</p>` : ''}
       </div>`;

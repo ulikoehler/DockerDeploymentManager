@@ -12,6 +12,7 @@ import {
 } from '../api';
 import { diffToHtml } from '../ansi';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 
 @customElement('ddm-git')
 export class DdmGit extends LitElement {
@@ -97,9 +98,9 @@ export class DdmGit extends LitElement {
       <div class="card">
         <div class="row">
           <h3>Git repositories</h3>
-          <button class="small secondary" @click=${() => (this.showClone = !this.showClone)}>
-            clone…</button>
-          <button class="small secondary" @click=${this.refresh}>refresh</button>
+          <button class="small secondary icon-btn" title="clone repository" aria-label="clone repository" @click=${() => (this.showClone = !this.showClone)}>
+            ${icon('git-pull')}</button>
+          <button class="small secondary icon-btn" title="refresh repositories" aria-label="refresh repositories" @click=${this.refresh}>${icon('refresh')}</button>
         </div>
         ${this.showClone
           ? html`<div class="row" style="margin:.4em 0">
@@ -109,7 +110,7 @@ export class DdmGit extends LitElement {
                 @input=${(e: any) => (this.clonePath = e.target.value)} />
               <input placeholder="branch (optional)" .value=${this.cloneBranch}
                 @input=${(e: any) => (this.cloneBranch = e.target.value)} />
-              <button class="small" ?disabled=${!this.cloneUrl} @click=${this.doClone}>clone</button>
+              <button class="small icon-btn" ?disabled=${!this.cloneUrl} title="clone repository" aria-label="clone repository" @click=${this.doClone}>${icon('download')}</button>
             </div>`
           : ''}
         ${this.repos.length
@@ -131,12 +132,12 @@ export class DdmGit extends LitElement {
             <div class="row">
               <h3>${s.path}</h3>
               <span class="badge muted">${s.status.branch}</span>
-              <button class="small" @click=${() => this.action('pull')}>pull</button>
-              <button class="small secondary" @click=${() => this.action('fetch')}>fetch</button>
+              <button class="small icon-btn" title="pull repository" aria-label="pull repository" @click=${() => this.action('pull')}>${icon('git-pull')}</button>
+              <button class="small secondary icon-btn" title="fetch repository" aria-label="fetch repository" @click=${() => this.action('fetch')}>${icon('download')}</button>
               <input placeholder="base ref (e.g. HEAD~3, main)" style="width:10em"
                 .value=${this.diffBase} @input=${(e: any) => (this.diffBase = e.target.value)}>
-              <button class="small secondary" ?disabled=${this.diffLoading}
-                @click=${this.showDiff}>${this.diffLoading ? 'loading…' : 'diff'}</button>
+              <button class="small secondary icon-btn" ?disabled=${this.diffLoading}
+                title="show diff" aria-label="show diff" @click=${this.showDiff}>${icon(this.diffLoading ? 'refresh' : 'diff')}</button>
               <select @change=${(e: any) => e.target.value && this.action('checkout', e.target.value)}>
                 <option value="">switch branch…</option>
                 ${s.branches.local.map(

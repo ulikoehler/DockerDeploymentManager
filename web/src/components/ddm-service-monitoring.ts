@@ -8,6 +8,7 @@ import {
   apiMonitorEvents,
 } from '../api';
 import { sharedStyles } from '../styles';
+import { icon } from '../icons';
 import './ddm-code-editor';
 
 const HEALTH_KINDS = [
@@ -166,8 +167,8 @@ export class DdmServiceMonitoring extends LitElement {
         <div class="row">
           <h3>Monitoring <span class="muted">${this.name}</span></h3>
           <span style="flex:1"></span>
-          <button class="small secondary" @click=${this.checkNow}>check now</button>
-          <button class="small secondary" @click=${this.startEdit}>edit config</button>
+          <button class="small secondary icon-btn" title="run monitoring check now" aria-label="run monitoring check now" @click=${this.checkNow}>${icon('activity')}</button>
+          <button class="small secondary icon-btn" title="edit monitoring config" aria-label="edit monitoring config" @click=${this.startEdit}>${icon('edit')}</button>
         </div>
         ${st?.checks?.length
           ? html`<table><thead><tr><th>check</th><th>state</th><th>failures</th></tr></thead>
@@ -254,8 +255,8 @@ export class DdmServiceMonitoring extends LitElement {
         </div>
 
         <div class="toolbar">
-          <button @click=${this.save}>save</button>
-          <button class="secondary" @click=${() => (this.editing = false)}>cancel</button>
+          <button class="icon-btn" title="save monitoring config" aria-label="save monitoring config" @click=${this.save}>${icon('save')}</button>
+          <button class="secondary icon-btn" title="cancel" aria-label="cancel" @click=${() => (this.editing = false)}>${icon('x')}</button>
           <span class="muted">${cfg ? '' : 'no monitoring config yet — saving creates one'}</span>
         </div>`
         : html`<div class="card">
