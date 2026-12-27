@@ -57,6 +57,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--container")
     s.add_argument("--since", type=int)
 
+    s = sub.add_parser("journal"); s.add_argument("service")
+    s.add_argument("op", nargs="?", default="show",
+                   choices=["units", "show", "follow", "download"])
+    s.add_argument("--unit", help="journalctl unit (default: <service>.service)")
+    s.add_argument("--lines", type=int, default=200)
+    s.add_argument("--tail", type=int, default=200)
+    s.add_argument("-o", "--output", help="download: output file")
+
     for a in ("update", "pull", "up", "down", "restart", "start", "stop",
               "enable", "disable"):
         s = sub.add_parser(a); s.add_argument("service")
@@ -187,6 +195,19 @@ async def _follow(client: DdmClient, args) -> int:
         print(f"{tag} {text}", file=out)
 
 
+async def _follow_journal(client: DdmClient, args) -> int:
+    it = await client.follow_journal(args.service, unit=args.unit,
+                                     tail=args.tail)
+    async for line in it:
+        if line.get("type") == "error":
+            print(line.get("message", "journal error"), file=sys.stderr)
+            break
+        stream = line.get("stream", "stdout")
+        print(line.get("text", "").rstrip("\n"),
+              file=sys.stderr if stream == "stderr" else sys.stdout)
+    return 0
+
+
 async def _stream_exec(client: DdmClient, exec_id: str) -> int:
     it = await client.stream_execution(exec_id)
     rc = 0
@@ -290,6 +311,21 @@ def dispatch(args) -> int:
                         stream=args.stream, container=args.container,
                         since=args.since):
             print(f"[{l.get('service')}] {l.get('text', '').rstrip()}")
+    elif cmd == "journal":
+        if args.op == "units":
+            out(c.journal_units(args.service))
+        elif args.op == "follow":
+            return asyncio.run(_follow_journal(c, args))
+        elif args.op == "download":
+            data = c.journal_download(args.service, unit=args.unit)
+            if args.output:
+                with open(args.output, "wb") as f:
+                    f.write(data)
+                print(args.output)
+            else:
+                sys.stdout.buffer.write(data)
+        else:
+            print(c.journal(args.service, unit=args.unit, lines=args.lines))
     elif cmd in ("update", "pull", "up", "down", "restart", "start", "stop",
                  "enable", "disable"):
         r = c.action(args.service, cmd)

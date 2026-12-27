@@ -94,6 +94,15 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/services/:name/actions", post(services::action))
         .route("/api/services/:name/logs", get(services::logs))
+        .route("/api/services/:name/journal", get(services::journal))
+        .route(
+            "/api/services/:name/journal/units",
+            get(services::journal_units_list),
+        )
+        .route(
+            "/api/services/:name/journal/download",
+            get(services::journal_download),
+        )
         // container exec
         .route(
             "/api/services/:name/containers",
@@ -243,5 +252,6 @@ pub fn api_router() -> Router<AppState> {
         .route("/ws/execute", get(ws::execute_ws_root))
         .route("/ws/executions/:id", get(ws::execute_ws))
         .route("/ws/services/:name/logs", get(ws::service_logs_ws))
+        .route("/ws/services/:name/journal", get(ws::service_journal_ws))
         .route("/ws/events", get(ws::events_ws))
 }

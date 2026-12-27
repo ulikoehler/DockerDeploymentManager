@@ -368,6 +368,104 @@ async fn stream_service_logs(
 }
 
 // ---------------------------------------------------------------------------
+// /ws/services/{name}/journal — journalctl follow for the service unit
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct JournalWsQuery {
+    /// Unit to follow — one of the service's journal-accessible units;
+    /// defaults to `<name>.service`.
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub tail: Option<usize>,
+}
+
+pub async fn service_journal_ws(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<JournalWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !ws_origin_ok(&state.config.get().await.server.cors_origins, &headers) {
+        return crate::auth::forbidden();
+    }
+    ws.on_upgrade(move |socket| async move {
+        let cfg = state.config.get().await;
+        if !can_access_service(&user.user, &name, cfg.security.default_access) {
+            drop(cfg);
+            let _ = socket.close().await;
+            return;
+        }
+        let requested = q.unit.clone().unwrap_or_else(|| format!("{name}.service"));
+        let unit = match crate::api::services::checked_journal_unit(&cfg.backup, &name, &requested)
+        {
+            Ok(u) => u,
+            Err(_) => {
+                drop(cfg);
+                let _ = socket.close().await;
+                return;
+            }
+        };
+        drop(cfg);
+        stream_service_journal(socket, state, unit, q.tail, user.token.clone()).await;
+    })
+}
+
+async fn stream_service_journal(
+    socket: WebSocket,
+    state: AppState,
+    unit: String,
+    tail: Option<usize>,
+    token: String,
+) {
+    let (mut sender, _recv) = socket.split();
+    let tail = tail.unwrap_or(200).min(10_000) as u64;
+    let mut stream = match state
+        .agent
+        .stream(
+            crate::agent::proto::ExecVerb::JournalFollow {
+                unit: unit.clone(),
+                tail,
+            },
+            &token,
+        )
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = sender
+                .send(Message::Text(format!(
+                    "{{\"type\":\"error\",\"message\":\"journal stream: {e}\"}}"
+                )))
+                .await;
+            return;
+        }
+    };
+    // Dropping `stream` on disconnect is what stops the agent-side
+    // `journalctl -f` (spawn_and_stream_follow kills the child).
+    while let Some(msg) = stream.recv().await {
+        match msg {
+            crate::protocol::ServerMessage::LogOutput { text, stream, .. } => {
+                let line = serde_json::json!({
+                    "type": "log",
+                    "unit": unit,
+                    "stream": stream,
+                    "text": text,
+                })
+                .to_string();
+                if sender.send(Message::Text(line)).await.is_err() {
+                    break;
+                }
+            }
+            crate::protocol::ServerMessage::ExecutionFinished { .. } => break,
+            _ => continue,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // /ws/events — monitoring events broadcast
 // ---------------------------------------------------------------------------
 

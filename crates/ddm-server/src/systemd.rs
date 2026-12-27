@@ -526,22 +526,41 @@ pub async fn list_units_matching(
     Ok(svcs)
 }
 
-/// `journalctl -u <unit>` on the host.
-pub async fn journal_logs(host: &Arc<dyn HostExec>, unit: &str, lines: usize) -> Result<String> {
-    let out = host
-        .run(
-            "journalctl",
-            &[
-                "-u".into(),
-                unit.into(),
-                "-n".into(),
-                lines.to_string(),
-                "--no-pager".into(),
-                "-o".into(),
-                "cat".into(),
-            ],
-        )
-        .await?;
+/// journalctl `-o` formats we allow callers to request. The value is
+/// passed as a plain argv element (no shell), but keeping a whitelist
+/// stops surprises if journalctl grows formats with side effects.
+const JOURNAL_OUTPUTS: &[&str] = &[
+    "cat",
+    "short",
+    "short-iso",
+    "short-precise",
+    "short-full",
+    "verbose",
+    "export",
+    "json",
+    "json-pretty",
+    "json-sse",
+    "with-unit",
+];
+
+/// `journalctl -u <unit>` on the host. `lines = None` dumps the whole
+/// journal for the unit; `output` selects the journalctl `-o` format.
+pub async fn journal_logs_opts(
+    host: &Arc<dyn HostExec>,
+    unit: &str,
+    lines: Option<usize>,
+    output: &str,
+) -> Result<String> {
+    if !JOURNAL_OUTPUTS.contains(&output) {
+        anyhow::bail!("unsupported journalctl output format '{output}'");
+    }
+    let mut args = vec!["-u".into(), unit.into()];
+    if let Some(n) = lines {
+        args.push("-n".into());
+        args.push(n.to_string());
+    }
+    args.extend(["--no-pager".into(), "-o".into(), output.into()]);
+    let out = host.run("journalctl", &args).await?;
     if !out.success() {
         anyhow::bail!("journalctl failed: {}", out.stderr);
     }

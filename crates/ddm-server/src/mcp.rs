@@ -415,6 +415,17 @@ pub struct UnitLogsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct JournalArgs {
+    pub name: String,
+    /// journalctl unit name — one of the service's journal-accessible
+    /// units (see service_journal_units); defaults to `<name>.service`.
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub lines: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CommandRunArgs {
     pub section: usize,
     pub item: usize,
@@ -699,6 +710,32 @@ impl DdmMcp {
             },
         };
         finish(api::services::logs(user, self.st(), Path(p.name), Query(q)).await).await
+    }
+
+    #[tool(
+        description = "Fetch journalctl logs for a service unit or its backup units (view the unit list via service_journal_units)"
+    )]
+    async fn service_journal(
+        &self,
+        McpUser(user): McpUser,
+        Parameters(p): Parameters<JournalArgs>,
+    ) -> Result<McpJson<Value>, ErrorData> {
+        let q = api::services::JournalQuery {
+            unit: p.unit,
+            lines: p.lines.unwrap_or(200),
+        };
+        finish(api::services::journal(user, self.st(), Path(p.name), Query(q)).await).await
+    }
+
+    #[tool(
+        description = "List the journalctl-accessible units of a service (compose unit + backup units)"
+    )]
+    async fn service_journal_units(
+        &self,
+        McpUser(user): McpUser,
+        Parameters(p): Parameters<NameArg>,
+    ) -> Result<McpJson<Value>, ErrorData> {
+        finish(api::services::journal_units_list(user, self.st(), Path(p.name)).await).await
     }
 
     // -- files ----------------------------------------------------------------

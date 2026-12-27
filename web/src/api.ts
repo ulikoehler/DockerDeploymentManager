@@ -170,6 +170,13 @@ export const apiRegenUnit = (name: string, enable = true, start = false) =>
   api(`/api/services/${name}/unit/regenerate`, { method: 'POST', body: { enable, start } });
 export const apiLogs = (name: string, q: Record<string, string | number | undefined>) =>
   api(`/api/services/${name}/logs`, { query: q });
+export const apiJournalUnits = (name: string) =>
+  api<string[]>(`/api/services/${name}/journal/units`);
+export const apiJournal = (name: string, q: { unit?: string; lines?: number } = {}) =>
+  api<string>(`/api/services/${name}/journal`, { query: q });
+export function journalDownloadUrl(name: string, unit: string): string {
+  return `/api/services/${name}/journal/download?unit=${encodeURIComponent(unit)}`;
+}
 export const apiBackup = (name: string) => api(`/api/services/${name}/backup`);
 export const apiPutBackup = (name: string, cfg: unknown) =>
   api(`/api/services/${name}/backup`, { method: 'PUT', body: cfg });

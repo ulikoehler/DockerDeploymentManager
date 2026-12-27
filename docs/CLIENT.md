@@ -137,6 +137,8 @@ ddm-client services
 ddm-client status [service]
 ddm-client logs <svc> [--follow] [--grep X] [--regex X] [--exclude-regex X]
      [--stream stderr] [--container web] [--since 1700000000] [--tail 500]
+ddm-client journal <svc> [units|show|follow|download] [--unit U]
+     [--lines N] [--tail N] [-o file]
 ddm-client update|pull|up|down|restart|start|stop|enable|disable <svc>
 ddm-client create <name> --compose compose.yml | --template <id> [--var k=v]
      [--no-unit] [--no-enable] [--start]
@@ -192,6 +194,16 @@ async def tail():
     async for line in it:
         print(line)
 asyncio.run(tail())
+
+# journalctl for the service unit + backup units
+c.journal_units("web")                    # ["web.service", "ddm-backup-web.service", "ddm-backup-web.timer"]
+print(c.journal("web", lines=100))        # snapshot, cat format
+open("web.log", "wb").write(c.journal_download("web", unit="ddm-backup-web.service"))
+async def jtail():
+    it = await c.follow_journal("web", unit="web.service")
+    async for line in it:
+        print(line["text"], end="")
+asyncio.run(jtail())
 
 # compose round-trip (policy-validated server-side)
 comp = c.get_compose("web")

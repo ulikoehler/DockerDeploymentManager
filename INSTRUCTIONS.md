@@ -67,6 +67,7 @@ repos.
 | Read / replace systemd unit | `service_get_unit`, `service_put_unit` | `GET/PUT /api/services/{name}/unit` |
 | Unit health check / regenerate | `service_check_unit`, `service_regenerate_unit` | `…/unit/check`, `…/unit/regenerate` |
 | Filtered container logs | `service_logs` | `GET /api/services/{name}/logs` |
+| journalctl view / follow / download | `service_journal`, `service_journal_units` | `GET /api/services/{name}/journal`, `…/journal/download`, `WS /ws/services/{name}/journal` |
 
 Actions: `pull`, `up`, `down`, `restart`, `update` (pull + `up -d
 --remove-orphans`), `start`, `stop`, `enable`, `disable`.
@@ -85,6 +86,22 @@ Actions: `pull`, `up`, `down`, `restart`, `update` (pull + `up -d
 - *Debug a crash*: `service_logs {name:"api", tail:500, grep:"error"}`,
   then `container_exec {name:"api", container:"api-api-1",
   command:["sh","-c","env | sort"]}` to inspect the runtime environment.
+- *Read the systemd journal*: `service_journal_units {name:"api"}` lists
+  the units a caller may read — the compose unit `<name>.service` plus
+  the backup units `<backup.unit_prefix>-<name>.service` / `.timer`.
+  `service_journal {name:"api", unit:"ddm-backup-api.service",
+  lines:500}` returns the last N entries (default 200, max 10000); omit
+  `unit` for the compose unit. REST: `GET
+  /api/services/{name}/journal?unit=…&lines=…` (JSON string),
+  `GET …/journal/download?unit=…` for the full journal as a
+  `text/plain` attachment, and `WS /ws/services/{name}/journal` for a
+  live `journalctl -f` stream (`{"type":"log","unit","stream","text"}`
+  frames; query params `unit`, `tail`). The web UI exposes the same as the service's
+  **Journal** tab; the Python client as `ddm journal <svc>
+  [units|show|follow|download]`. Any user or scoped token with access to
+  the service may read its units — no operator role needed; operators
+  additionally keep group-scoped access to arbitrary units. Unit names
+  outside the service's set are rejected before reaching the host.
 
 ### 2. Files inside a service dir
 
