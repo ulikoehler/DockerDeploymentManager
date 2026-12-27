@@ -277,6 +277,112 @@ pub async fn set_password(
     Ok(ok(true))
 }
 
+/// Passkey management for an arbitrary user: admins may manage anyone's
+/// keys (provisioning, recovery); users may manage their own — the agent
+/// re-checks admin-ness whenever `for_user` differs from the caller.
+#[allow(clippy::result_large_err)]
+fn require_admin_or_self(user: &AuthUser, name: &str) -> Result<(), Response> {
+    if user.user.is_admin() || user.user.name == name {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
+pub async fn passkeys_list_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    require_admin_or_self(&user, &name)?;
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeysList {
+            token: user.token.clone(),
+            for_user: Some(name),
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(ok(v))
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyRegisterStart {
+    /// Human label for the key ("laptop", "yubikey", ...).
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn passkey_register_start_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<PasskeyRegisterStart>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    require_admin_or_self(&user, &name)?;
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeyRegisterStart {
+            token: user.token.clone(),
+            name: req.name,
+            for_user: Some(name),
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(ok(v))
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyRegisterFinish {
+    pub ceremony_id: String,
+    pub credential: serde_json::Value,
+}
+
+/// No `for_user` here: the ceremony id is bound agent-side to the user the
+/// registration was started for; the agent allows the target user or an
+/// admin to complete it.
+pub async fn passkey_register_finish_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(_name): Path<String>,
+    Json(req): Json<PasskeyRegisterFinish>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeyRegisterFinish {
+            token: user.token.clone(),
+            ceremony_id: req.ceremony_id,
+            credential: req.credential,
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    state
+        .audit
+        .record(&user.user.name, "passkey_register", "passkey", "");
+    Ok(ok(v))
+}
+
+pub async fn passkey_delete_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path((name, credential_id)): Path<(String, String)>,
+) -> Result<Json<crate::auth::SuccessResponse<serde_json::Value>>, Response> {
+    require_admin_or_self(&user, &name)?;
+    let v = state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::PasskeyDelete {
+            token: user.token.clone(),
+            credential_id,
+            for_user: Some(name),
+        })
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    state
+        .audit
+        .record(&user.user.name, "passkey_delete", "passkey", "");
+    Ok(ok(v))
+}
+
 pub async fn set_access(
     user: AuthUser,
     State(state): State<AppState>,

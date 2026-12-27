@@ -609,6 +609,10 @@ pub enum CryptoOp {
         token: String,
         /// Human label for the key ("laptop", "yubikey", ...).
         name: Option<String>,
+        /// Admin: register the passkey for this user instead of the
+        /// caller. Ignored/`None` = the caller's own account.
+        #[serde(default)]
+        for_user: Option<String>,
     },
     /// Finish passkey registration. The state stays inside the agent and
     /// the ceremony id is single-use.
@@ -620,11 +624,17 @@ pub enum CryptoOp {
     /// List passkey metadata for the authenticated user.
     PasskeysList {
         token: String,
+        /// Admin: list this user's passkeys instead of the caller's.
+        #[serde(default)]
+        for_user: Option<String>,
     },
     /// Delete one of the authenticated user's passkeys by credential id.
     PasskeyDelete {
         token: String,
         credential_id: String,
+        /// Admin: delete from this user's passkeys instead of the caller's.
+        #[serde(default)]
+        for_user: Option<String>,
     },
     /// Start username-bound passkey login. Public endpoint; challenge
     /// state remains agent-side.

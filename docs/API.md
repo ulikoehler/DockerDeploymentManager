@@ -223,6 +223,10 @@ bind-mounted so host-side units see the same files. Refs/URLs are validated
 | GET/PUT/DELETE | `/api/users/{name}` | self may GET itself; PUT body may include `restrictions` |
 | PUT | `/api/users/{name}/password` | `{password}` — self or admin |
 | PUT | `/api/users/{name}/access` | `[{type: exact|glob|regex, pattern, effect: allow|deny}]` |
+| GET | `/api/users/{name}/passkeys` | → `{passkeys[]}` — self or admin |
+| POST | `/api/users/{name}/passkeys/register/start` | `{name?}` → `{ceremony_id, options}` — enroll a passkey on that user's account; self or admin |
+| POST | `/api/users/{name}/passkeys/register/finish` | `{ceremony_id, credential}` → `{passkeys[]}`; the ceremony is bound to the user it was started for — that user or an admin may finish it |
+| DELETE | `/api/users/{name}/passkeys/{id}` | remove one of that user's passkeys — self or admin |
 
 ## Host systemd groups
 

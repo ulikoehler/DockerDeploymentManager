@@ -1737,6 +1737,163 @@ async fn passkey_full_registration_and_login_flow() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+/// Admins can enroll passkeys on other users' accounts from the user
+/// management API — the credential lands on the target user and that user
+/// can then log in with it. Non-admins cannot touch other accounts.
+#[tokio::test]
+async fn admin_managed_passkey_for_other_user() {
+    use webauthn_authenticator_rs::prelude::{
+        CreationChallengeResponse, RequestChallengeResponse, Url, WebauthnAuthenticator,
+    };
+    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+
+    let h = harness().await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    let (_, viewer) = login(&h.app, "viewer", PASSWORD).await;
+    let origin = Url::parse("http://localhost:8080").unwrap();
+    let mut authenticator = SoftPasskey::new(true);
+
+    // A non-admin cannot list/register/delete passkeys for another user.
+    let (st, _, _) = call(
+        &h.app,
+        "GET",
+        "/api/users/admin/passkeys",
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = call(
+        &h.app,
+        "POST",
+        "/api/users/admin/passkeys/register/start",
+        Some(&viewer),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Admin starts a registration ceremony bound to `viewer`.
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/users/viewer/passkeys/register/start",
+        Some(&admin),
+        Some(serde_json::json!({"name": "provisioned"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "admin register start failed: {j}");
+    assert_eq!(
+        j.pointer("/data/options/publicKey/user/name")
+            .and_then(|v| v.as_str()),
+        Some("viewer")
+    );
+    let ceremony_id = j
+        .pointer("/data/ceremony_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let creation: CreationChallengeResponse =
+        serde_json::from_value(j.pointer("/data/options").unwrap().clone()).unwrap();
+    let credential = authenticator
+        .do_registration(origin.clone(), creation)
+        .unwrap();
+
+    // The admin completes the ceremony, as the provisioning UI does —
+    // the ceremony is bound agent-side to `viewer`.
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/users/viewer/passkeys/register/finish",
+        Some(&admin),
+        Some(serde_json::json!({
+            "ceremony_id": ceremony_id,
+            "credential": serde_json::to_value(&credential).unwrap(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "admin register finish failed: {j}");
+    let passkeys = j
+        .pointer("/data/passkeys")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert_eq!(passkeys.len(), 1);
+    assert_eq!(
+        passkeys[0].pointer("/name").and_then(|v| v.as_str()),
+        Some("provisioned")
+    );
+
+    // The credential is listed under viewer, and viewer can log in with it.
+    let (st, _, j) = call(
+        &h.app,
+        "GET",
+        "/api/users/viewer/passkeys",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "admin passkey list failed: {j}");
+    assert_eq!(
+        j.pointer("/data/passkeys/0/name").and_then(|v| v.as_str()),
+        Some("provisioned")
+    );
+
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/login/start",
+        None,
+        Some(serde_json::json!({"name": "viewer"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "viewer passkey login start failed: {j}");
+    let login_ceremony = j
+        .pointer("/data/ceremony_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let request: RequestChallengeResponse =
+        serde_json::from_value(j.pointer("/data/options").unwrap().clone()).unwrap();
+    let assertion = authenticator.do_authentication(origin, request).unwrap();
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/login/finish",
+        None,
+        Some(serde_json::json!({
+            "ceremony_id": login_ceremony,
+            "credential": serde_json::to_value(assertion).unwrap(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "viewer passkey login failed: {j}");
+    assert_eq!(
+        j.pointer("/data/name").and_then(|v| v.as_str()),
+        Some("viewer")
+    );
+
+    // Admin can also remove the passkey from the user's account.
+    let cred_id = passkeys[0].pointer("/id").and_then(|v| v.as_str()).unwrap();
+    let (st, _, j) = call(
+        &h.app,
+        "DELETE",
+        &format!("/api/users/viewer/passkeys/{cred_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "admin passkey delete failed: {j}");
+    let (st, _, _) = call(
+        &h.app,
+        "POST",
+        "/api/auth/passkey/login/start",
+        None,
+        Some(serde_json::json!({"name": "viewer"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
 /// A service-scoped token minted by an admin keeps `operator` (admin
 /// implies it) so compose actions/units work on the allowed services —
 /// but never `admin` itself.

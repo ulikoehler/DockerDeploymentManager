@@ -3,10 +3,13 @@ import { customElement, state } from 'lit/decorators.js';
 import {
   apiUsers, apiCreateUser, apiDeleteUser, apiSetPassword, apiSetAccess,
   apiUpdateUser, apiUserEffective, apiLogoutAll, apiMe, UserView,
+  apiUserPasskeys, apiUserPasskeyRegisterStart, apiUserPasskeyRegisterFinish,
+  apiUserPasskeyDelete,
 } from '../api';
 import { sharedStyles } from '../styles';
 import { icon } from '../icons';
 import { ddmConfirm, ddmPrompt } from '../dialog';
+import { createPasskeyCredential, passkeySupported } from '../passkeys';
 
 const FEATURE_LABELS: Record<string, string> = {
   create_services: 'create services',
@@ -31,6 +34,9 @@ export class DdmUsers extends LitElement {
   @state() private users: UserView[] = [];
   @state() private selected = '';
   @state() private effective: any = null;
+  @state() private passkeys: any[] = [];
+  @state() private passkeyName = '';
+  @state() private passkeyBusy = false;
   @state() private msg = '';
   @state() private query = '';
   @state() private effQuery = '';
@@ -47,8 +53,47 @@ export class DdmUsers extends LitElement {
 
   private async loadEffective() {
     this.effective = null;
+    this.passkeys = [];
     if (!this.selected) return;
     this.effective = await apiUserEffective(this.selected).catch(() => null);
+    this.passkeys = await apiUserPasskeys(this.selected).catch(() => []);
+  }
+
+  private async registerPasskey() {
+    const u = this.sel();
+    if (!u) return;
+    if (!passkeySupported()) {
+      this.msg = 'this browser does not support passkeys/WebAuthn';
+      return;
+    }
+    this.passkeyBusy = true;
+    this.msg = '';
+    try {
+      const label = this.passkeyName.trim();
+      const start = await apiUserPasskeyRegisterStart(u.name, label || undefined);
+      const credential = await createPasskeyCredential(start.options);
+      await apiUserPasskeyRegisterFinish(u.name, start.ceremony_id, credential);
+      this.passkeyName = '';
+      this.msg = `passkey registered for ${u.name}`;
+      this.passkeys = await apiUserPasskeys(u.name).catch(() => this.passkeys);
+    } catch (e: any) {
+      this.msg = e?.message ?? 'passkey registration failed';
+    } finally {
+      this.passkeyBusy = false;
+    }
+  }
+
+  private async deletePasskey(id: string) {
+    const u = this.sel();
+    if (!u) return;
+    if (!(await ddmConfirm(`remove this passkey from ${u.name}?`, { danger: true }))) return;
+    try {
+      await apiUserPasskeyDelete(u.name, id);
+      this.msg = 'passkey removed';
+      this.passkeys = await apiUserPasskeys(u.name).catch(() => this.passkeys);
+    } catch (e: any) {
+      this.msg = e.message;
+    }
   }
 
   private sel() {
@@ -279,6 +324,28 @@ export class DdmUsers extends LitElement {
                 <button class="small icon-btn" title="save access rules" aria-label="save access rules" @click=${() =>
                   this.saveAccess(u, (this.shadowRoot!.getElementById('access-ta') as HTMLTextAreaElement).value)
                 }>${icon('save')}</button>
+              </div>
+              <h4>Passkeys</h4>
+              <p class="muted">passkeys let ${u.name} sign in without a password. Registering here
+                creates the key on this device for ${u.name} — hand the device to the user afterwards.</p>
+              ${this.passkeys.length
+                ? html`<table><thead><tr><th>name</th><th>created</th><th>credential</th><th></th></tr></thead>
+                    <tbody>${this.passkeys.map((p) => html`<tr>
+                      <td>${p.name || 'passkey'}</td>
+                      <td class="muted">${p.created_at ? new Date(p.created_at * 1000).toLocaleString() : '—'}</td>
+                      <td class="muted"><code>${String(p.id ?? '').slice(0, 18)}…</code></td>
+                      <td><button class="small danger icon-btn" title="remove passkey" aria-label="remove passkey" @click=${() => this.deletePasskey(p.id)}>${icon('trash')}</button></td>
+                    </tr>`)}</tbody></table>`
+                : html`<p class="muted">no passkeys registered</p>`}
+              <div class="row">
+                <input style="width:16em" maxlength="80" placeholder="passkey label (e.g. laptop)"
+                  .value=${this.passkeyName}
+                  @input=${(e: Event) => (this.passkeyName = (e.target as HTMLInputElement).value)}>
+                <button class="small icon-btn" ?disabled=${this.passkeyBusy || !passkeySupported()}
+                  title="register passkey for ${u.name}" aria-label="register passkey"
+                  @click=${this.registerPasskey}>
+                  ${icon('key')}${this.passkeyBusy ? '…' : 'register'}</button>
+                ${!passkeySupported() ? html`<span class="muted">not supported by this browser/context</span>` : ''}
               </div>
             </div>`
           : html`<p class="muted">select a user</p>`}

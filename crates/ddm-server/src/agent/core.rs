@@ -1700,10 +1700,29 @@ impl AgentCore {
             .collect()
     }
 
+    /// Resolve which user's passkeys a management op targets. `for_user`
+    /// naming someone else requires admin; naming the caller (or `None`)
+    /// is plain self-service.
+    fn passkey_target(&self, caller: &User, for_user: Option<&str>) -> Result<User> {
+        match for_user {
+            Some(name) if name != caller.name => {
+                Self::require_admin(caller)?;
+                let file = self.users_file()?;
+                file.users
+                    .iter()
+                    .find(|u| u.name == name)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("unknown user"))
+            }
+            _ => Ok(caller.clone()),
+        }
+    }
+
     async fn do_passkey_register_start(
         &self,
         token: &str,
         label: Option<String>,
+        for_user: Option<&str>,
     ) -> Result<serde_json::Value> {
         let (claims, user) = self.token_user(token)?;
         if claims.scope.is_some() {
@@ -1713,11 +1732,13 @@ impl AgentCore {
         self.prune_passkey_states();
         let cfg = self.cfg.get().await;
         let wa = self.webauthn(&cfg)?;
-        let exclude = if user.passkeys.is_empty() {
+        let target = self.passkey_target(&user, for_user)?;
+        let exclude = if target.passkeys.is_empty() {
             None
         } else {
             Some(
-                user.passkeys
+                target
+                    .passkeys
                     .iter()
                     .map(|p| p.credential.cred_id().clone())
                     .collect(),
@@ -1725,9 +1746,9 @@ impl AgentCore {
         };
         let (options, state) = wa
             .start_passkey_registration(
-                Self::passkey_user_uuid(&user.name),
-                &user.name,
-                &user.name,
+                Self::passkey_user_uuid(&target.name),
+                &target.name,
+                &target.name,
                 exclude,
             )
             .map_err(|e| anyhow!("cannot start passkey registration: {e}"))?;
@@ -1746,7 +1767,7 @@ impl AgentCore {
             pending.insert(
                 ceremony_id.clone(),
                 PendingPasskeyRegistration {
-                    user: user.name.clone(),
+                    user: target.name.clone(),
                     label,
                     state,
                     created: std::time::Instant::now(),
@@ -1776,8 +1797,11 @@ impl AgentCore {
             .unwrap()
             .remove(ceremony_id)
             .ok_or_else(|| anyhow!("unknown or expired passkey registration"))?;
+        // The ceremony is bound to the user it was started for; an admin
+        // may complete it on their behalf (provisioning a key for another
+        // account), anyone else must be that user.
         if pending.user != user.name {
-            bail!("passkey registration belongs to another user");
+            Self::require_admin(&user).context("passkey registration belongs to another user")?;
         }
         let credential: RegisterPublicKeyCredential = serde_json::from_value(credential_json)
             .context("invalid passkey registration response")?;
@@ -1801,7 +1825,7 @@ impl AgentCore {
         let u = file
             .users
             .iter_mut()
-            .find(|u| u.name == user.name)
+            .find(|u| u.name == pending.user)
             .ok_or_else(|| anyhow!("unknown user"))?;
         u.passkeys.push(users::PasskeyEntry {
             id: id.clone(),
@@ -1814,33 +1838,40 @@ impl AgentCore {
         let fresh = file
             .users
             .iter()
-            .find(|u| u.name == user.name)
+            .find(|u| u.name == pending.user)
             .ok_or_else(|| anyhow!("unknown user"))?;
         Ok(serde_json::json!({"passkeys": Self::passkey_views(fresh)}))
     }
 
-    async fn do_passkeys_list(&self, token: &str) -> Result<serde_json::Value> {
+    async fn do_passkeys_list(
+        &self,
+        token: &str,
+        for_user: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let (claims, user) = self.token_user(token)?;
         if claims.scope.is_some() {
             bail!("scoped tokens cannot list passkeys");
         }
-        Ok(serde_json::json!({"passkeys": Self::passkey_views(&user)}))
+        let target = self.passkey_target(&user, for_user)?;
+        Ok(serde_json::json!({"passkeys": Self::passkey_views(&target)}))
     }
 
     async fn do_passkey_delete(
         &self,
         token: &str,
         credential_id: &str,
+        for_user: Option<&str>,
     ) -> Result<serde_json::Value> {
         let (claims, user) = self.token_user(token)?;
         if claims.scope.is_some() {
             bail!("scoped tokens cannot delete passkeys");
         }
+        let target = self.passkey_target(&user, for_user)?;
         let mut file = self.users_file()?;
         let u = file
             .users
             .iter_mut()
-            .find(|u| u.name == user.name)
+            .find(|u| u.name == target.name)
             .ok_or_else(|| anyhow!("unknown user"))?;
         let before = u.passkeys.len();
         u.passkeys.retain(|p| p.id != credential_id);
@@ -1852,7 +1883,7 @@ impl AgentCore {
         let fresh = file
             .users
             .iter()
-            .find(|u| u.name == user.name)
+            .find(|u| u.name == target.name)
             .ok_or_else(|| anyhow!("unknown user"))?;
         Ok(serde_json::json!({"passkeys": Self::passkey_views(fresh)}))
     }
@@ -2232,8 +2263,13 @@ impl AgentCore {
                 self.do_authenticate(&name, &password, ip.as_deref(), ua.as_deref())
                     .await
             }
-            CryptoOp::PasskeyRegisterStart { token, name } => {
-                self.do_passkey_register_start(&token, name).await
+            CryptoOp::PasskeyRegisterStart {
+                token,
+                name,
+                for_user,
+            } => {
+                self.do_passkey_register_start(&token, name, for_user.as_deref())
+                    .await
             }
             CryptoOp::PasskeyRegisterFinish {
                 token,
@@ -2243,11 +2279,17 @@ impl AgentCore {
                 self.do_passkey_register_finish(&token, &ceremony_id, credential)
                     .await
             }
-            CryptoOp::PasskeysList { token } => self.do_passkeys_list(&token).await,
+            CryptoOp::PasskeysList { token, for_user } => {
+                self.do_passkeys_list(&token, for_user.as_deref()).await
+            }
             CryptoOp::PasskeyDelete {
                 token,
                 credential_id,
-            } => self.do_passkey_delete(&token, &credential_id).await,
+                for_user,
+            } => {
+                self.do_passkey_delete(&token, &credential_id, for_user.as_deref())
+                    .await
+            }
             CryptoOp::PasskeyLoginStart { name, ip } => {
                 self.do_passkey_login_start(&name, ip.as_deref()).await
             }

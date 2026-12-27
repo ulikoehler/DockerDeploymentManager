@@ -72,6 +72,19 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/users/:name/effective", get(users::effective))
         .route("/api/users/:name/password", put(users::set_password))
         .route("/api/users/:name/access", put(users::set_access))
+        .route("/api/users/:name/passkeys", get(users::passkeys_list_user))
+        .route(
+            "/api/users/:name/passkeys/register/start",
+            post(users::passkey_register_start_user),
+        )
+        .route(
+            "/api/users/:name/passkeys/register/finish",
+            post(users::passkey_register_finish_user),
+        )
+        .route(
+            "/api/users/:name/passkeys/:id",
+            delete(users::passkey_delete_user),
+        )
         // services
         .route("/api/services", get(services::list).post(services::create))
         .route(

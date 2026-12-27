@@ -251,6 +251,20 @@ export const apiSetPassword = (name: string, password: string, currentPassword?:
 export const apiSetAccess = (name: string, rules: unknown) =>
   api(`/api/users/${name}/access`, { method: 'PUT', body: rules });
 export const apiUserEffective = (name: string) => api(`/api/users/${name}/effective`);
+export const apiUserPasskeys = (name: string) =>
+  api<{ passkeys: any[] }>(`/api/users/${name}/passkeys`).then((r) => r.passkeys ?? []);
+export const apiUserPasskeyRegisterStart = (name: string, label?: string) =>
+  api<any>(`/api/users/${name}/passkeys/register/start`, {
+    method: 'POST',
+    body: { name: label },
+  });
+export const apiUserPasskeyRegisterFinish = (name: string, ceremonyId: string, credential: unknown) =>
+  api<any>(`/api/users/${name}/passkeys/register/finish`, {
+    method: 'POST',
+    body: { ceremony_id: ceremonyId, credential },
+  });
+export const apiUserPasskeyDelete = (name: string, id: string) =>
+  api<any>(`/api/users/${name}/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' });
 export const apiLogoutAll = () => api('/api/auth/logout-all', { method: 'POST' });
 export const apiExecContainer = (name: string, container: string, command: string) =>
   api(`/api/services/${name}/exec`, { method: 'POST', body: { container, command } });

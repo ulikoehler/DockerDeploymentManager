@@ -303,6 +303,7 @@ pub async fn passkey_register_start(
         .crypto(crate::agent::proto::CryptoOp::PasskeyRegisterStart {
             token: user.token.clone(),
             name: req.name,
+            for_user: None,
         })
         .await
         .map_err(|e| bad_request(format!("{e:#}")))?;
@@ -343,6 +344,7 @@ pub async fn passkeys_list(
         .agent
         .crypto(crate::agent::proto::CryptoOp::PasskeysList {
             token: user.token.clone(),
+            for_user: None,
         })
         .await
         .map_err(|e| bad_request(format!("{e:#}")))?;
@@ -359,6 +361,7 @@ pub async fn passkey_delete(
         .crypto(crate::agent::proto::CryptoOp::PasskeyDelete {
             token: user.token.clone(),
             credential_id: credential_id.clone(),
+            for_user: None,
         })
         .await
         .map_err(|e| bad_request(format!("{e:#}")))?;
