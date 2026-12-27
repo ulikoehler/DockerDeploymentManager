@@ -130,6 +130,50 @@ fn unit_in_group(cfg: &AppConfig, unit: &str) -> bool {
     })
 }
 
+/// Resolve a journalctl-accessible unit to the ddm service that owns it:
+/// `<svc>.service`, or the backup units
+/// `<backup.unit_prefix>-<svc>.service` / `.timer`. Returns the service
+/// name, or None when the unit is not one of those shapes or the service
+/// does not exist.
+fn journal_unit_service(cfg: &AppConfig, unit: &str) -> Option<String> {
+    let prefix = format!("{}-", cfg.backup.unit_prefix);
+    if let Some(stem) = unit.strip_suffix(".service") {
+        // The service's own unit wins over the backup-prefix reading —
+        // a service may itself be named like a backup unit.
+        if svc_ops::get_service(cfg, stem).is_ok() {
+            return Some(stem.to_string());
+        }
+        if let Some(rest) = stem.strip_prefix(&prefix) {
+            if svc_ops::get_service(cfg, rest).is_ok() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    if let Some(stem) = unit.strip_suffix(".timer") {
+        if let Some(rest) = stem.strip_prefix(&prefix) {
+            if svc_ops::get_service(cfg, rest).is_ok() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Journal access: operators keep the group-scoped rule (admins
+/// unrestricted); additionally any user with access to the service that
+/// owns the unit — its compose unit or its backup units — may read it.
+fn authorize_journal_unit(cfg: &AppConfig, u: &User, unit: &str) -> Result<()> {
+    if u.has_role("operator") && (u.is_admin() || unit_in_group(cfg, unit)) {
+        return Ok(());
+    }
+    if let Some(svc) = journal_unit_service(cfg, unit) {
+        if crate::permissions::can_access_service(u, &svc, cfg.security.default_access) {
+            return Ok(());
+        }
+    }
+    bail!("journal access denied for unit {unit}")
+}
+
 pub struct AgentCore {
     pub cfg: Arc<SharedConfig>,
     pub config_dir: PathBuf,
@@ -781,8 +825,9 @@ impl AgentCore {
             }
             // ---- systemd surface: operator, like the server ----
             // `ListUnits` backs the operator-only systemd API; `Journal`
-            // additionally mirrors the server's group-membership gate so a
-            // non-admin operator cannot read arbitrary unit logs.
+            // allows operators (group-scoped unless admin) plus any user
+            // with access to the service owning the unit or its backup
+            // units — mirroring the server's per-service journal gate.
             SyncVerb::ListUnits { .. } => {
                 let (_c, u) = self.scoped_user(token, cfg)?;
                 Self::require_feature(&u, u.has_role("operator"), "operator role")?;
@@ -790,10 +835,7 @@ impl AgentCore {
             }
             SyncVerb::Journal { unit, .. } => {
                 let (_c, u) = self.scoped_user(token, cfg)?;
-                Self::require_feature(&u, u.has_role("operator"), "operator role")?;
-                if !u.is_admin() && !unit_in_group(cfg, unit) {
-                    bail!("unit outside configured systemd groups");
-                }
+                authorize_journal_unit(cfg, &u, unit)?;
                 Ok(Some(u))
             }
             // `UnitState`/`UnitPathExists` also back the unit summary shown
@@ -978,6 +1020,15 @@ impl AgentCore {
                         command.join(" ")
                     ),
                 );
+                Ok(u)
+            }
+            // Passive journal follow: same unit→service gate as the
+            // synchronous `Journal` verb — operators (group-scoped) or
+            // users with access to the owning service / its backup units.
+            ExecVerb::JournalFollow { unit, .. } => {
+                let (_c, u) = self.scoped_user(token, cfg)?;
+                check_unit_name(unit)?;
+                authorize_journal_unit(cfg, &u, unit)?;
                 Ok(u)
             }
             ExecVerb::ImageLoad { .. } => {
@@ -1903,11 +1954,18 @@ impl AgentCore {
                     crate::systemd::list_units_matching(&self.host, &regex).await?,
                 )?)
             }
-            SyncVerb::Journal { unit, lines } => {
+            SyncVerb::Journal {
+                unit,
+                lines,
+                all,
+                output,
+            } => {
                 self.justify_token(token, "journal", &unit)?;
                 check_unit_name(&unit)?;
+                let lines = if all { None } else { Some(lines.min(10_000)) };
+                let output = output.as_deref().unwrap_or("cat");
                 Ok(serde_json::to_value(
-                    crate::systemd::journal_logs(&self.host, &unit, lines.min(10_000)).await?,
+                    crate::systemd::journal_logs_opts(&self.host, &unit, lines, output).await?,
                 )?)
             }
             SyncVerb::NotifierMut { op } => {
@@ -3274,6 +3332,26 @@ impl AgentCore {
                 }
                 Ok(code == 0)
             }
+            ExecVerb::JournalFollow { unit, tail } => {
+                // Authorization ran in precheck_exec (unit → owning
+                // service's access rules, or operator group membership).
+                check_unit_name(unit)?;
+                let script = format!(
+                    "exec journalctl -u {} -n {} -f --no-pager -o short-iso",
+                    sq(unit),
+                    (*tail).min(10_000)
+                );
+                let item = host_shell_item_for(
+                    cfg,
+                    shell_item(&format!("journal follow ({unit})"), &script, "."),
+                );
+                let def = &item.command_sequence[0];
+                let args = crate::exec::build_args(&def.args, &HashMap::new());
+                Ok(
+                    crate::exec::spawn_and_stream_follow(def, &args, &item.work_dir, eid, tx)
+                        .await?,
+                )
+            }
             ExecVerb::ImageLoad { path } => {
                 // Authorization ran in precheck_exec (push_images feature).
                 let mut load_argv = crate::runtime::cli_command(cfg);
@@ -3877,7 +3955,7 @@ fn exec_verb_op(v: &ExecVerb) -> Option<&'static str> {
         GitClone { .. } | GitOp { .. } => "git",
         BackupRun { .. } | BackupForget { .. } | BackupRestore { .. } => "backup",
         ServiceCreate { .. } | ServiceDelete { .. } => "services",
-        ContainerLogs { .. } => "logs",
+        ContainerLogs { .. } | JournalFollow { .. } => "logs",
         ImageLoad { .. } => "registry",
     })
 }

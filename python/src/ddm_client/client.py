@@ -159,6 +159,39 @@ class DdmClient:
         ws = await websockets.connect(url)
         return _WsIter(ws)
 
+    def journal_units(self, name: str) -> list[str]:
+        """journalctl-accessible units: `<name>.service` + backup units."""
+        return self._req("GET", f"/api/services/{name}/journal/units")
+
+    def journal(self, name: str, unit: str | None = None,
+                lines: int = 200) -> str:
+        """journalctl snapshot for one of the service's units."""
+        return self._req("GET", f"/api/services/{name}/journal",
+                         params={"unit": unit, "lines": lines})
+
+    async def follow_journal(self, name: str, unit: str | None = None,
+                             tail: int | None = 200) -> "AsyncIteratorShim":
+        """Async iterator of `journalctl -f` line dicts
+        ({type, unit, stream, text})."""
+        import websockets
+
+        url = self._ws_url(f"/ws/services/{name}/journal",
+                           {"unit": unit, "tail": tail})
+        ws = await websockets.connect(url)
+        return _WsIter(ws)
+
+    def journal_download(self, name: str,
+                         unit: str | None = None) -> bytes:
+        """Full journal for `unit` as raw bytes (text/plain)."""
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        params = {"unit": unit} if unit else {}
+        r = self._http.get(
+            f"{self.base_url}/api/services/{name}/journal/download",
+            params=params, headers=headers)
+        if not r.is_success:
+            raise DdmError(r.status_code, f"HTTP {r.status_code}")
+        return r.content
+
     # -- backup ---------------------------------------------------------------
 
     def get_backup(self, name: str) -> dict:

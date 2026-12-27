@@ -441,7 +441,16 @@ pub async fn run_steps(
             })
             .await;
 
-        match spawn_and_stream(cmd_def, &final_args, &item.work_dir, &execution_id, &tx).await {
+        match spawn_and_stream(
+            cmd_def,
+            &final_args,
+            &item.work_dir,
+            &execution_id,
+            &tx,
+            false,
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => {
                 overall_success = false;
@@ -465,12 +474,26 @@ pub async fn run_steps(
     overall_success
 }
 
+/// [`spawn_and_stream`] for unbounded follow streams (`journalctl -f`):
+/// returns as soon as the receiver is dropped, killing the child instead
+/// of waiting for a process that would otherwise run forever.
+pub async fn spawn_and_stream_follow(
+    cmd_def: &CommandDefinition,
+    args: &[String],
+    work_dir: &str,
+    execution_id: &str,
+    tx: &mpsc::Sender<ServerMessage>,
+) -> Result<bool> {
+    spawn_and_stream(cmd_def, args, work_dir, execution_id, tx, true).await
+}
+
 async fn spawn_and_stream(
     cmd_def: &CommandDefinition,
     args: &[String],
     work_dir: &str,
     execution_id: &str,
     tx: &mpsc::Sender<ServerMessage>,
+    follow: bool,
 ) -> Result<bool> {
     let mut cmd = tokio::process::Command::new(&cmd_def.program);
     cmd.args(args)
@@ -517,7 +540,20 @@ async fn spawn_and_stream(
         }
     });
 
-    let status = child.wait().await?;
+    let status = if follow {
+        tokio::select! {
+            s = child.wait() => s?,
+            _ = tx.closed() => {
+                let _ = child.kill().await;
+                unregister_child(execution_id);
+                let _ = h1.await;
+                let _ = h2.await;
+                return Ok(false);
+            }
+        }
+    } else {
+        child.wait().await?
+    };
     unregister_child(execution_id);
     let _ = h1.await;
     let _ = h2.await;

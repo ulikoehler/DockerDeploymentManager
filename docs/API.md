@@ -29,8 +29,16 @@ headers) — prefer `?ticket=` with a single-use ticket from
 | DELETE | `/api/services/{name}?down=&keep_dir=` | admin; optionally `down`s and removes unit |
 | POST   | `/api/services/{name}/actions` | `{action}`: `pull` `up` `down` `restart` `update` `start` `stop` `enable` `disable` → `{execution_id}` |
 | GET    | `/api/services/{name}/logs?tail=&since=&grep=&regex=&exclude_regex=&stream=&container=` | filtered snapshot |
+| GET    | `/api/services/{name}/journal?unit=&lines=` | `journalctl` snapshot for one of the service's units (default `<name>.service`, last `lines` entries) |
+| GET    | `/api/services/{name}/journal/units` | list of journal-accessible units: `<name>.service` + backup `<unit_prefix>-<name>.service`/`.timer` |
+| GET    | `/api/services/{name}/journal/download?unit=` | full journal for the unit as a `text/plain` attachment (`<unit>.log`) |
 | POST   | `/api/services/{name}/exec` | `{container, command}` — docker exec inside one of the service's containers (`exec_containers` feature or admin) → `{execution_id}` |
 | POST   | `/api/containers/{id}/exec` | `{command}` — exec in *any* container (admin only) → `{execution_id}` |
+
+The `journal*` endpoints need only access to the service itself (no
+operator role): a user/token may read `journalctl` output for the
+service's own unit and its backup units. Operators additionally keep
+the group-scoped `/api/systemd/*` surface.
 
 ### Compose file
 
@@ -246,6 +254,7 @@ Unit names must match a configured group's `unit_regex` (admins bypass).
 | Path | Description |
 |---|---|
 | `WS /ws/services/{name}/logs?follow=1&tail=&grep=&regex=&exclude_regex=&stream=&container=` | live filtered log lines as `{container, service, stream, text}` JSON |
+| `WS /ws/services/{name}/journal?unit=&tail=` | live `journalctl -f` lines as `{type:"log", unit, stream, text}` JSON; replays the last `tail` entries first |
 | `WS /ws/executions/{id}` | execution stream: `{"type":"execution_started"|"log_output"|"execution_finished", "data":{...}}` |
 | `WS /ws/execute` | same, plus client may send `{"type":"run","section":i,"item":j,"params":{}}` |
 | `WS /ws/events` | monitoring events: `monitor_state`, `alert_fired`, `alert_resolved`, `auto_action`, `config_reloaded` |

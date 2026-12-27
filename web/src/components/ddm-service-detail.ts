@@ -4,6 +4,7 @@ import { apiService, apiAction, apiCheckUnit, apiDeleteService, apiExecContainer
 import { sharedStyles } from '../styles';
 import { ddmConfirm, ddmPrompt } from '../dialog';
 import './ddm-log-viewer';
+import './ddm-journal-viewer';
 import './ddm-compose-editor';
 import './ddm-unit-editor';
 import './ddm-backup-panel';
@@ -217,6 +218,7 @@ export class DdmServiceDetail extends LitElement {
       <div class="tabs">
         ${this.tabBtn('overview', 'Overview')}
         ${this.tabBtn('logs', 'Logs')}
+        ${this.tabBtn('journal', 'Journal')}
         ${this.tabBtn('compose', 'Compose')}
         ${this.tabBtn('files', 'Files')}
         ${this.tabBtn('git', 'Git')}
@@ -232,6 +234,8 @@ export class DdmServiceDetail extends LitElement {
     switch (this.tab) {
       case 'logs':
         return html`<ddm-log-viewer name=${this.name}></ddm-log-viewer>`;
+      case 'journal':
+        return html`<ddm-journal-viewer name=${this.name}></ddm-journal-viewer>`;
       case 'compose':
         return html`<ddm-compose-editor name=${this.name}></ddm-compose-editor>`;
       case 'files':

@@ -94,6 +94,10 @@ async fn harness_no_webdav() -> Harness {
 }
 
 async fn harness_opts(webdav: bool) -> Harness {
+    harness_with_host(webdav, hostexec::build(config::HostExecKind::Local, 1)).await
+}
+
+async fn harness_with_host(webdav: bool, host: Arc<dyn hostexec::HostExec>) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
@@ -133,7 +137,6 @@ async fn harness_opts(webdav: bool) -> Harness {
     .unwrap();
     let users = Arc::new(users::UserStore::load(&users_path).unwrap());
 
-    let host = hostexec::build(config::HostExecKind::Local, 1);
     let docker_mock = Arc::new(docker::MockDocker::default());
     let docker: Arc<dyn docker::DockerApi> = docker_mock.clone();
     let exec = Arc::new(exec::ExecutionManager::new(50));
@@ -1627,6 +1630,116 @@ async fn systemd_unit_injection_rejected() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "legit unit_execute failed: {j}");
+}
+
+#[tokio::test]
+async fn service_journal_view_download_and_gate() {
+    // journalctl is mocked at the HostExec boundary: echo the -o format
+    // back so view (cat) and download (short-iso) are distinguishable.
+    let mock = hostexec::MockExec::new();
+    mock.on("journalctl", |_, args| {
+        let output = args
+            .iter()
+            .position(|a| a == "-o")
+            .map(|i| args[i + 1].clone())
+            .unwrap_or_default();
+        hostexec::HostOutput {
+            status: 0,
+            stdout: format!("OUT:{output}\n"),
+            stderr: String::new(),
+        }
+    });
+    let h = harness_with_host(true, Arc::new(mock)).await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    let (_, viewer) = login(&h.app, "viewer", PASSWORD).await;
+
+    // a user with no access rules (default_access: deny) gets nothing
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/users",
+        Some(&admin),
+        Some(serde_json::json!({"name": "nosvc", "password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    let (_, nosvc) = login(&h.app, "nosvc", PASSWORD).await;
+    let (st, _, _) = call(
+        &h.app,
+        "GET",
+        "/api/services/svc_a/journal/units",
+        Some(&nosvc),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // units list: compose unit + backup service/timer units
+    let (st, _, j) = call(
+        &h.app,
+        "GET",
+        "/api/services/svc_a/journal/units",
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    let units: Vec<String> = j
+        .pointer("/data")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        units,
+        vec![
+            "svc_a.service".to_string(),
+            "ddm-backup-svc_a.service".to_string(),
+            "ddm-backup-svc_a.timer".to_string(),
+        ]
+    );
+
+    // view: last N lines, cat output
+    let (st, _, j) = call(
+        &h.app,
+        "GET",
+        "/api/services/svc_a/journal?unit=svc_a.service&lines=10",
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    assert_eq!(j.pointer("/data").unwrap(), "OUT:cat\n");
+
+    // download: full dump in short-iso, served as an attachment
+    let (st, headers, _) = call(
+        &h.app,
+        "GET",
+        "/api/services/svc_a/journal/download?unit=ddm-backup-svc_a.timer",
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "attachment; filename=\"ddm-backup-svc_a.timer.log\""
+    );
+
+    // units outside the service's set — or malformed — never reach journalctl
+    for uri in [
+        "/api/services/svc_a/journal?unit=other.service",
+        "/api/services/svc_a/journal?unit=ddm-backup-svc_b.service",
+        "/api/services/svc_a/journal/download?unit=../../etc",
+        "/api/services/svc_a/journal?unit=svc_a.service%27%3Bid",
+    ] {
+        let (st, _, _) = call(&h.app, "GET", uri, Some(&viewer), None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}");
+    }
 }
 
 #[tokio::test]

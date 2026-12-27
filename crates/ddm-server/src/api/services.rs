@@ -6,8 +6,10 @@ use crate::policy::{self, PolicyViolation};
 use crate::services as svc_ops;
 use crate::AppState;
 use axum::{
+    body::Body,
     extract::{Path, Query, State},
-    response::Response,
+    http::header,
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -877,6 +879,137 @@ pub async fn logs(
         }
     }
     Ok(ok(lines))
+}
+
+// ---------------------------------------------------------------------------
+// journal (journalctl for the service unit + its backup units)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct JournalQuery {
+    /// Unit to read — one of [`journal_units`]; defaults to the service's
+    /// own `<name>.service` unit.
+    pub unit: Option<String>,
+    #[serde(default = "default_journal_lines")]
+    pub lines: usize,
+}
+fn default_journal_lines() -> usize {
+    200
+}
+
+/// Units whose journal a caller with access to `service` may read: the
+/// compose unit plus the backup service/timer units.
+pub(crate) fn journal_units(cfg: &crate::config::BackupConfig, service: &str) -> Vec<String> {
+    let (svc_unit, timer_unit) = crate::backup::unit_names(cfg, service);
+    vec![format!("{service}.service"), svc_unit, timer_unit]
+}
+
+/// Resolve `unit` against the service's journal-accessible set — the
+/// agent re-checks independently, this only shapes the request.
+pub(crate) fn checked_journal_unit(
+    cfg: &crate::config::BackupConfig,
+    service: &str,
+    unit: &str,
+) -> Result<String, Response> {
+    if !crate::api::systemd_api::valid_unit_name(unit) {
+        return Err(bad_request("invalid unit name"));
+    }
+    journal_units(cfg, service)
+        .into_iter()
+        .find(|u| u == unit)
+        .ok_or_else(|| bad_request("unit is not journal-accessible for this service"))
+}
+
+/// The journal-accessible units for a service (compose unit + backup
+/// service/timer units) — lets clients offer a picker without knowing
+/// the configured backup unit prefix.
+pub async fn journal_units_list(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<crate::auth::SuccessResponse<Vec<String>>>, Response> {
+    let svc = require_service_access(&state, &user, &name).await?;
+    let cfg = state.config.get().await;
+    Ok(ok(journal_units(&cfg.backup, &svc.name)))
+}
+
+pub async fn journal(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<JournalQuery>,
+) -> Result<Json<crate::auth::SuccessResponse<String>>, Response> {
+    let svc = require_service_access(&state, &user, &name).await?;
+    let cfg = state.config.get().await;
+    let requested = q
+        .unit
+        .clone()
+        .unwrap_or_else(|| format!("{}.service", svc.name));
+    let unit = checked_journal_unit(&cfg.backup, &svc.name, &requested)?;
+    drop(cfg);
+    let text: String = state
+        .agent
+        .call_as(
+            crate::agent::proto::SyncVerb::Journal {
+                unit: unit.clone(),
+                lines: q.lines.min(10_000),
+                all: false,
+                output: None,
+            },
+            &user.token,
+        )
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
+    state
+        .audit
+        .record(&user.user.name, "journal_view", &name, &unit);
+    Ok(ok(text))
+}
+
+/// Full journal for the unit as a downloadable text file.
+pub async fn journal_download(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<JournalQuery>,
+) -> Result<Response, Response> {
+    let svc = require_service_access(&state, &user, &name).await?;
+    let cfg = state.config.get().await;
+    let requested = q
+        .unit
+        .clone()
+        .unwrap_or_else(|| format!("{}.service", svc.name));
+    let unit = checked_journal_unit(&cfg.backup, &svc.name, &requested)?;
+    drop(cfg);
+    let text: String = state
+        .agent
+        .call_as(
+            crate::agent::proto::SyncVerb::Journal {
+                unit: unit.clone(),
+                lines: 0,
+                all: true,
+                output: Some("short-iso".to_string()),
+            },
+            &user.token,
+        )
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
+    state
+        .audit
+        .record(&user.user.name, "journal_download", &name, &unit);
+    let mut res = Body::from(text).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        "text/plain; charset=utf-8".parse().unwrap(),
+    );
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        format!("attachment; filename=\"{unit}.log\"")
+            .parse()
+            .unwrap(),
+    );
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------

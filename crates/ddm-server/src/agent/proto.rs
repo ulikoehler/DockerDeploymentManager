@@ -126,6 +126,10 @@ pub enum ExecVerb {
     /// `docker load -i <path>` — used by the OCI registry endpoint to
     /// import a pushed image tar into the local daemon.
     ImageLoad { path: String },
+    /// `journalctl -u <unit> -f` on the host, streamed as LogOutput lines.
+    /// Passive stream (like ContainerLogs): the last `tail` entries are
+    /// replayed first, then new entries follow until the receiver drops.
+    JournalFollow { unit: String, tail: u64 },
 }
 
 impl ComposeOp {
@@ -310,6 +314,9 @@ impl ExecVerb {
             ExecVerb::ImageLoad { path } => {
                 m("registry", format!("runtime image load {path}"), None)
             }
+            ExecVerb::JournalFollow { unit, tail } => {
+                m("logs", format!("journal follow {unit} (tail {tail})"), None)
+            }
         }
     }
 }
@@ -432,6 +439,14 @@ pub enum SyncVerb {
     Journal {
         unit: String,
         lines: usize,
+        /// Dump the entire journal for the unit (`lines` is ignored).
+        /// Used by the log-download endpoint.
+        #[serde(default)]
+        all: bool,
+        /// journalctl `-o` output format (whitelisted agent-side);
+        /// defaults to `cat`.
+        #[serde(default)]
+        output: Option<String>,
     },
     /// Admin: mutate monitoring.notifiers in config.yaml (agent owns the file).
     NotifierMut {

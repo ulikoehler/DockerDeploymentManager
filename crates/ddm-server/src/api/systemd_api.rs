@@ -40,7 +40,7 @@ fn unit_matches_group(cfg: &AppConfig, unit: &str) -> Option<String> {
 /// Unit names are interpolated into shell scripts — only allow characters
 /// systemd itself permits (alphanumerics plus `_.@-`), nothing that could
 /// break out of quoting or carry path traversal.
-fn valid_unit_name(unit: &str) -> bool {
+pub(crate) fn valid_unit_name(unit: &str) -> bool {
     !unit.is_empty()
         && unit.len() <= 256
         && unit
@@ -270,6 +270,8 @@ pub async fn unit_logs(
             crate::agent::proto::SyncVerb::Journal {
                 unit: unit.clone(),
                 lines: q.lines,
+                all: false,
+                output: None,
             },
             &user.token,
         )
