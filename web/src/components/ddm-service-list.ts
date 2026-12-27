@@ -72,7 +72,11 @@ export class DdmServiceList extends LitElement {
       return (
         s.name.toLowerCase().includes(q) ||
         (s.description ?? '').toLowerCase().includes(q) ||
-        s.containers.some((c) => c.service.toLowerCase().includes(q))
+        s.containers.some(
+          (c) =>
+            c.service.toLowerCase().includes(q) ||
+            c.name.toLowerCase().includes(q),
+        )
       );
     });
     // favorites pinned to the top, then the chosen ordering

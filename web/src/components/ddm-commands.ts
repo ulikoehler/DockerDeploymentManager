@@ -41,6 +41,7 @@ export class DdmCommands extends LitElement {
   @state() private itemEdit: { si: number; ii: number } | null = null;
   @state() private itemDraft: any = null;
   @state() private newSectionTitle = '';
+  @state() private query = '';
   private ws?: WebSocket;
 
   connectedCallback() {
@@ -373,6 +374,21 @@ export class DdmCommands extends LitElement {
 
   // ---- render ------------------------------------------------------------
 
+  private itemMatch(item: any): boolean {
+    const q = this.query.trim().toLowerCase();
+    return !q || JSON.stringify(item).toLowerCase().includes(q);
+  }
+
+  private get visibleSections() {
+    if (!this.query.trim()) return this.sections;
+    return this.sections
+      .map((s) => ({
+        ...s,
+        items: (s.items ?? []).filter((it: any) => this.itemMatch(it)),
+      }))
+      .filter((s) => s.items.length > 0);
+  }
+
   render() {
     return html`
       <h2>Commands
@@ -383,7 +399,11 @@ export class DdmCommands extends LitElement {
           ? html`<button class="small secondary" style="float:right" @click=${() => { this.editing = false; this.drafts = null; this.itemEdit = null; }}>done editing</button>`
           : ''}
       </h2>
-      ${this.sections.map(
+      <div class="row" style="margin-bottom:.5em">
+        <input placeholder="filter items…" style="flex:1;max-width:22em"
+          .value=${this.query} @input=${(e: any) => (this.query = e.target.value)}>
+      </div>
+      ${this.visibleSections.map(
         (s) => html`
           <div class="card">
             <h3>${s.title}</h3>
@@ -401,6 +421,9 @@ export class DdmCommands extends LitElement {
           </div>
         `,
       )}
+      ${this.query.trim() && !this.visibleSections.length && !this.editing
+        ? html`<div class="card"><p class="muted">no items match the filter</p></div>`
+        : ''}
       ${!this.sections.length && !this.editing
         ? html`<div class="card"><p class="muted">no commands configured — sections live in <code>config.yaml</code>; as admin you can add them here</p></div>`
         : ''}
@@ -418,8 +441,11 @@ export class DdmCommands extends LitElement {
                   <button class="small" @click=${() => this.saveSection(si)}>save</button>
                   <button class="small danger" @click=${() => this.deleteSection(si)}>delete</button>
                 </div>
-                ${(s.items ?? []).map(
-                  (it: any, ii: number) => html`
+                ${(s.items ?? [])
+                  .map((it: any, ii: number) => ({ it, ii }))
+                  .filter(({ it }: any) => this.itemMatch(it))
+                  .map(
+                  ({ it, ii }: any) => html`
                     <div class="row" style="margin:.35em 0">
                       <span style="flex:1">${it.title}
                         <span class="muted">— ${(it.command_sequence ?? []).map((c: any) => c.program).join(' → ')}</span></span>
@@ -427,7 +453,9 @@ export class DdmCommands extends LitElement {
                       <button class="small danger" @click=${() => this.deleteItem(si, ii)}>×</button>
                     </div>`,
                 )}
-                ${!s.items?.length ? html`<p class="muted">no items yet</p>` : ''}
+                ${!(s.items ?? []).some((it: any) => this.itemMatch(it))
+                  ? html`<p class="muted">${this.query.trim() ? 'no items match the filter' : 'no items yet'}</p>`
+                  : ''}
               </div>`,
           )}
           <div class="card">

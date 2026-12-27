@@ -33,6 +33,7 @@ export class DdmFiles extends LitElement {
   @state() private dirty = false;
   @state() private msg = '';
   @state() private newName = '';
+  @state() private entryQuery = '';
   @state() private webdavEnabled = false;
   @state() private imgUrl: string | null = null;
   private dirtyRelease: (() => void) | null = null;
@@ -77,6 +78,7 @@ export class DdmFiles extends LitElement {
       }
       this.dirty = false;
       this.msg = '';
+      this.entryQuery = '';
     } catch (e: any) {
       this.msg = e.message;
     }
@@ -217,6 +219,10 @@ export class DdmFiles extends LitElement {
     // API node kinds are serde variants ("Dir"/"File"/"Binary") while
     // entry kinds are lowercase — normalize before comparing.
     const kind = n?.kind?.toLowerCase();
+    const eq = this.entryQuery.trim().toLowerCase();
+    const entries = ((n?.entries as Entry[] | undefined) ?? []).filter(
+      (e) => !eq || e.name.toLowerCase().includes(eq),
+    );
     return html`
       <div class="card">
         <div class="row"><h3>Files</h3>${this.crumbs()}</div>
@@ -225,8 +231,14 @@ export class DdmFiles extends LitElement {
           : ''}
         ${kind === 'dir'
           ? html`
+              <div class="row" style="margin-bottom:.3em">
+                <input placeholder="filter files…" style="flex:1;max-width:16em"
+                  .value=${this.entryQuery}
+                  @input=${(e: any) => (this.entryQuery = e.target.value)}>
+                ${eq ? html`<span class="muted">${entries.length}/${(n.entries as Entry[]).length}</span>` : ''}
+              </div>
               <table><tbody>
-                ${(n.entries as Entry[]).map((e) => {
+                ${entries.map((e) => {
                   const child = this.path ? `${this.path}/${e.name}` : e.name;
                   return html`<tr>
                     <td>
@@ -242,6 +254,9 @@ export class DdmFiles extends LitElement {
                     </td>
                   </tr>`;
                 })}
+                ${!entries.length
+                  ? html`<tr><td colspan="4" class="muted">${eq ? 'no entries match the filter' : 'empty directory'}</td></tr>`
+                  : ''}
               </tbody></table>
               <div class="row" style="margin-top:.5em">
                 <input placeholder="name" .value=${this.newName}

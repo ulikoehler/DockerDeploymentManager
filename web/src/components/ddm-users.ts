@@ -31,6 +31,8 @@ export class DdmUsers extends LitElement {
   @state() private selected = '';
   @state() private effective: any = null;
   @state() private msg = '';
+  @state() private query = '';
+  @state() private effQuery = '';
 
   connectedCallback() {
     super.connectedCallback();
@@ -156,9 +158,19 @@ export class DdmUsers extends LitElement {
     this.loadEffective();
   }
 
+  private get filteredUsers() {
+    const q = this.query.trim().toLowerCase();
+    if (!q) return this.users;
+    return this.users.filter(
+      (x) => x.name.toLowerCase().includes(q) || x.roles.join(' ').toLowerCase().includes(q),
+    );
+  }
+
   render() {
     const u = this.sel();
-    const effSvcs = this.effective?.services ? Object.entries(this.effective.services) : [];
+    const eq = this.effQuery.trim().toLowerCase();
+    const effSvcs = (this.effective?.services ? Object.entries(this.effective.services) : [])
+      .filter(([name]) => !eq || name.toLowerCase().includes(eq));
     return html`
       <h2>Users</h2>
       ${this.msg ? html`<p class="muted">${this.msg}</p>` : ''}
@@ -176,12 +188,14 @@ export class DdmUsers extends LitElement {
       <div class="row" style="align-items:flex-start">
         <div class="card" style="min-width:320px">
           <div class="toolbar" style="justify-content:flex-end">
+            <input placeholder="filter users…" style="flex:1;min-width:8em"
+              .value=${this.query} @input=${(e: any) => (this.query = e.target.value)}>
             <button class="small danger" @click=${this.logoutAll}>logout all sessions</button>
           </div>
           <table>
             <thead><tr><th>name</th><th>roles</th><th></th></tr></thead>
             <tbody>
-              ${this.users.map(
+              ${this.filteredUsers.map(
                 (x) => html`<tr>
                   <td><a href="#" @click=${(e: Event) => { e.preventDefault(); this.select(x.name); }}
                     style="color:var(--link)">${x.name}</a></td>
@@ -245,12 +259,16 @@ export class DdmUsers extends LitElement {
                 : ''}
               ${this.effective
                 ? html`<h4>Effective access <span class="muted">(as enforced — default_access: ${this.effective.default_access}, compose policy: ${this.effective.compose_policy})</span></h4>
+                    <div class="row">
+                      <input placeholder="filter services…" style="flex:1;min-width:8em"
+                        .value=${this.effQuery} @input=${(e: any) => (this.effQuery = e.target.value)}>
+                    </div>
                     <div class="checks">
                       ${effSvcs.map(
                         ([name, ok]) => html`<span class="badge ${ok ? 'ok' : 'err'}"
                           title="${name}: ${ok ? 'allowed' : 'denied'}">${name}</span>`,
                       )}
-                      ${!effSvcs.length ? html`<span class="muted">no services</span>` : ''}
+                      ${!effSvcs.length ? html`<span class="muted">${eq ? 'no services match' : 'no services'}</span>` : ''}
                     </div>`
                 : html`<p class="muted">loading effective access…</p>`}
               <h4>Access rules <span class="muted">(first match wins; deny first)</span></h4>
