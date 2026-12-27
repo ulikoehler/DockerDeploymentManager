@@ -1,5 +1,5 @@
 import { LitElement, html } from 'lit';
-import { customElement } from 'lit/decorators.js';
+import { customElement, state } from 'lit/decorators.js';
 import { sharedStyles } from '../styles';
 
 interface Ep { method: string; path: string; desc: string }
@@ -27,6 +27,9 @@ const GROUPS: { title: string; eps: Ep[] }[] = [
       { method: 'GET/PUT', path: '/api/services/:name/compose', desc: 'compose file — server validates YAML + policy before save' },
       { method: 'POST', path: '/api/services/:name/actions', desc: '{action: up|down|restart|pull|update|enable|disable} → execution_id' },
       { method: 'GET', path: '/api/services/:name/logs', desc: 'log snapshot (?tail=&grep=)' },
+      { method: 'GET', path: '/api/services/:name/journal', desc: 'journalctl snapshot for service/backup units (?unit=&lines=)' },
+      { method: 'GET', path: '/api/services/:name/journal/units', desc: 'journal-accessible units (compose + backup)' },
+      { method: 'GET', path: '/api/services/:name/journal/download', desc: 'full journal as text/plain attachment (?unit=)' },
       { method: 'POST', path: '/api/services/:name/exec', desc: 'container exec into a service container' },
       { method: 'POST', path: '/api/containers/:id/exec', desc: 'container exec into any container' },
       { method: 'GET', path: '/api/services/:name/unit', desc: 'systemd unit content' },
@@ -125,6 +128,7 @@ const GROUPS: { title: string; eps: Ep[] }[] = [
       { method: 'WS', path: '/ws/execute?id=', desc: 'attach to a running execution (replay + live)' },
       { method: 'WS', path: '/ws/executions/:id', desc: 'same, by execution id' },
       { method: 'WS', path: '/ws/services/:name/logs', desc: 'live container logs (follow/grep)' },
+      { method: 'WS', path: '/ws/services/:name/journal', desc: 'live journalctl follow (?unit=&tail=)' },
       { method: 'WS', path: '/ws/events', desc: 'global monitor/alert event stream' },
     ],
   },
@@ -134,15 +138,39 @@ const GROUPS: { title: string; eps: Ep[] }[] = [
 export class DdmApiDocs extends LitElement {
   static styles = [sharedStyles];
 
+  @state() private query = '';
+
+  private get groups() {
+    const q = this.query.trim().toLowerCase();
+    if (!q) return GROUPS;
+    return GROUPS.map((g) => ({
+      ...g,
+      eps: g.eps.filter(
+        (e) =>
+          e.method.toLowerCase().includes(q) ||
+          e.path.toLowerCase().includes(q) ||
+          e.desc.toLowerCase().includes(q) ||
+          g.title.toLowerCase().includes(q),
+      ),
+    })).filter((g) => g.eps.length > 0);
+  }
+
   render() {
+    const groups = this.groups;
     return html`
       <h2>API reference</h2>
+      <div class="row" style="margin-bottom:.5em">
+        <input placeholder="filter method/path/description…" style="flex:1;max-width:26em"
+          .value=${this.query} @input=${(e: any) => (this.query = e.target.value)}>
+        ${this.query.trim() ? html`<span class="muted">${groups.reduce((n, g) => n + g.eps.length, 0)} endpoints</span>` : ''}
+      </div>
       <p class="muted">all endpoints live under the same origin as this UI. authenticate with
         <code>Authorization: Bearer &lt;jwt&gt;</code> — mint scoped tokens on the
         <a href="#/token">Tokens</a> page. responses are wrapped in
         <code>{"success":true,"data":…}</code>; errors as <code>{"success":false,"error":"…"}</code>.
         scoped tokens can only narrow permissions, never widen them.</p>
-      ${GROUPS.map(
+      ${groups.length
+        ? groups.map(
         (g) => html`<div class="card">
           <h3>${g.title}</h3>
           <table><tbody>
@@ -155,7 +183,8 @@ export class DdmApiDocs extends LitElement {
             )}
           </tbody></table>
         </div>`,
-      )}
+      )
+        : html`<p class="muted">no endpoints match the filter</p>`}
     `;
   }
 }

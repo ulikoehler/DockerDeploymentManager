@@ -58,6 +58,7 @@ export class DdmMonitorPanel extends LitElement {
   @state() private msg = '';
   @state() private editing: string | null = null; // notifier id or 'new'
   @state() private form: Record<string, string> = { type: 'slack_webhook' };
+  @state() private checkQuery = '';
   @property({ type: Boolean }) admin = false;
   private timer?: number;
 
@@ -192,6 +193,18 @@ export class DdmMonitorPanel extends LitElement {
 
   render() {
     const entries = Object.entries(this.status);
+    const cq = this.checkQuery.trim().toLowerCase();
+    const checkRows = entries
+      .flatMap(([svc, st]: [string, any]) =>
+        (st.checks || []).map((c: any) => ({ svc, c })),
+      )
+      .filter(
+        ({ svc, c }: any) =>
+          !cq ||
+          `${svc} ${c.kind}:${c.id} ${c.state} ${c.last_match ?? ''}`
+            .toLowerCase()
+            .includes(cq),
+      );
     return html`
       <h2>Monitoring</h2>
       <div class="card">
@@ -224,25 +237,29 @@ export class DdmMonitorPanel extends LitElement {
         ${this.msg ? html`<p class="muted">${this.msg}</p>` : ''}
       </div>
       <div class="card">
-        <h3>Service checks</h3>
-        ${entries.length
+        <div class="row">
+          <h3>Service checks</h3>
+          <span style="flex:1"></span>
+          <input placeholder="filter…" style="width:12em"
+            .value=${this.checkQuery}
+            @input=${(e: any) => (this.checkQuery = e.target.value)}>
+        </div>
+        ${checkRows.length
           ? html`<table>
               <thead><tr><th>service</th><th>check</th><th>state</th><th>failures</th><th>last match</th></tr></thead>
               <tbody>
-                ${entries.flatMap(([svc, st]: [string, any]) =>
-                  (st.checks || []).map(
-                    (c: any) => html`<tr>
-                      <td><a href="#/service/${svc}" style="color:var(--link)">${svc}</a></td>
-                      <td class="muted">${c.kind}:${c.id}</td>
-                      <td>${this.stateBadge(c.state)}</td>
-                      <td>${c.failures}</td>
-                      <td class="muted" style="max-width:24em;overflow:hidden;text-overflow:ellipsis">${c.last_match ?? ''}</td>
-                    </tr>`,
-                  ),
+                ${checkRows.map(
+                  ({ svc, c }: any) => html`<tr>
+                    <td><a href="#/service/${svc}" style="color:var(--link)">${svc}</a></td>
+                    <td class="muted">${c.kind}:${c.id}</td>
+                    <td>${this.stateBadge(c.state)}</td>
+                    <td>${c.failures}</td>
+                    <td class="muted" style="max-width:24em;overflow:hidden;text-overflow:ellipsis">${c.last_match ?? ''}</td>
+                  </tr>`,
                 )}
               </tbody>
             </table>`
-          : html`<p class="muted">no checks configured</p>`}
+          : html`<p class="muted">${entries.length ? 'no checks match the filter' : 'no checks configured'}</p>`}
       </div>
     `;
   }

@@ -77,6 +77,7 @@ export class DdmToken extends LitElement {
     public_key_auth?: boolean;
   } | null = null;
   @state() private tokens: any[] = [];
+  @state() private tokenQuery = '';
   @state() private msg = '';
 
   connectedCallback() {
@@ -97,6 +98,30 @@ export class DdmToken extends LitElement {
     } catch {
       return '';
     }
+  }
+
+  private tokenHaystack(t: any): string {
+    return [
+      t.kind, t.name, t.user, t.ua, t.jti,
+      t.services?.join(','), t.actions?.join(','), t.ops?.join(','),
+      t.service_creates, t.manage_created, t.create_domain,
+      t.browser_login_denied && 'no-browser-login',
+      t.public_key && 'key-bound',
+      t.read_other_service_files && 'read-other-files',
+      t.revoked && 'revoked',
+      t.exp * 1000 < Date.now() && 'expired',
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+  }
+
+  private get filteredTokens() {
+    const sorted = [...this.tokens].sort(
+      (a, b) => (a.kind === 'session' ? 0 : 1) - (b.kind === 'session' ? 0 : 1),
+    );
+    const q = this.tokenQuery.trim().toLowerCase();
+    return q ? sorted.filter((t) => this.tokenHaystack(t).includes(q)) : sorted;
   }
 
   private async loadTokens() {
@@ -620,14 +645,18 @@ PY`;
         : ''}
 
       <div class="card">
-        <h3>sessions &amp; tokens</h3>
+        <div class="row">
+          <h3>sessions &amp; tokens</h3>
+          <span style="flex:1"></span>
+          <input placeholder="filter…" style="width:14em"
+            .value=${this.tokenQuery}
+            @input=${(e: any) => (this.tokenQuery = e.target.value)}>
+        </div>
         ${this.tokens.length
           ? html`<table><thead><tr>
               <th></th><th>kind</th><th>name</th><th>user</th><th>client</th><th>scope</th><th>issued</th><th>expires</th><th>state</th>
             </tr></thead>
-            <tbody>${[...this.tokens]
-              .sort((a, b) => (a.kind === 'session' ? 0 : 1) - (b.kind === 'session' ? 0 : 1))
-              .map(
+            <tbody>${this.filteredTokens.map(
               (t) => html`<tr>
                 <td>${!t.revoked && t.exp * 1000 > Date.now()
                   ? html`<button class="small danger" @click=${() => this.revoke(t.jti)}>${t.kind === 'session' ? 'sign out' : 'revoke'}</button>`
@@ -658,7 +687,9 @@ PY`;
                     ? html`<span class="badge">expired</span>`
                     : html`<span class="badge ok">active</span>`}</td>
               </tr>`,
-            )}</tbody></table>`
+            )}${!this.filteredTokens.length
+              ? html`<tr><td colspan="9" class="muted">no tokens match the filter</td></tr>`
+              : ''}</tbody></table>`
           : html`<p class="muted">nothing yet — login sessions and tokens you generate above appear here</p>`}
         <p class="muted">admins see all users' sessions and tokens; other users see only their own. Revoking a session signs that browser out on its next request.</p>
       </div>

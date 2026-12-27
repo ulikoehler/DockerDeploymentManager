@@ -17,6 +17,7 @@ export class DdmBackupPanel extends LitElement {
   @state() private info: any = null;
   @state() private check: any = null;
   @state() private snapshots: any[] = [];
+  @state() private snapQuery = '';
   @state() private msg = '';
   @state() private editing = false;
   @state() private cfgText = '';
@@ -38,6 +39,14 @@ export class DdmBackupPanel extends LitElement {
     super.connectedCallback();
     this.refresh();
     apiMe().then((m: any) => (this.isAdmin = (m?.roles ?? []).includes('admin'))).catch(() => {});
+  }
+
+  private get filteredSnapshots() {
+    const q = this.snapQuery.trim().toLowerCase();
+    if (!q) return this.snapshots;
+    return this.snapshots.filter((s: any) =>
+      `${s.short_id ?? ''} ${s.id ?? ''} ${s.time ?? ''}`.toLowerCase().includes(q),
+    );
   }
 
   private async refresh() {
@@ -325,13 +334,21 @@ export class DdmBackupPanel extends LitElement {
             </details>`
           : ''}
         ${this.snapshots.length
-          ? html`<table><thead><tr><th>snapshot</th><th>time</th><th></th></tr></thead>
-              <tbody>${this.snapshots.map(
+          ? html`<div class="row" style="margin:.4em 0">
+              <input placeholder="filter snapshots…" style="flex:1;max-width:16em"
+                .value=${this.snapQuery}
+                @input=${(e: any) => (this.snapQuery = e.target.value)}>
+              ${this.snapQuery.trim() ? html`<span class="muted">${this.filteredSnapshots.length}/${this.snapshots.length}</span>` : ''}
+            </div>
+            <table><thead><tr><th>snapshot</th><th>time</th><th></th></tr></thead>
+              <tbody>${this.filteredSnapshots.map(
                 (s: any) => html`<tr><td class="muted">${s.short_id || s.id}</td>
                   <td class="muted">${s.time}</td>
                   <td><button class="small secondary"
                     @click=${() => this.restore(s.short_id || s.id)}>restore</button></td></tr>`,
-              )}</tbody></table>`
+              )}${!this.filteredSnapshots.length
+                ? html`<tr><td colspan="3" class="muted">no snapshots match the filter</td></tr>`
+                : ''}</tbody></table>`
           : ''}
       </div>
     `;
