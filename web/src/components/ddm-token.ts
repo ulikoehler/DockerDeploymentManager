@@ -285,6 +285,14 @@ export class DdmToken extends LitElement {
     try {
       this.issued = await apiIssueToken(body);
       this.loadTokens();
+      // Bearer tokens only: the agent prompt embeds the secret, so there is
+      // nothing useful to copy for key-bound grants.
+      if (!this.issued.public_key_auth) {
+        this.copy(
+          this.agentPrompt(this.issued.token, this.issued.expires_at),
+          'token generated — agent prompt copied to clipboard',
+        );
+      }
     } catch (e: any) {
       this.msg = e.message;
     }
@@ -307,8 +315,8 @@ export class DdmToken extends LitElement {
     return ua.slice(0, 32);
   }
 
-  private copy(text: string) {
-    navigator.clipboard?.writeText(text).then(() => (this.msg = 'copied'));
+  private copy(text: string, note = 'copied') {
+    navigator.clipboard?.writeText(text).then(() => (this.msg = note));
   }
 
   private clientConfig(token: string): string {
@@ -617,10 +625,10 @@ PY`;
               <p class="muted">activation token id:</p>
               <textarea class="token-out" readonly rows="2">${this.issued.token_id ?? ''}</textarea>
               <div class="toolbar">
-                <button class="small icon-btn" title="copy token id" aria-label="copy token id" @click=${() => this.copy(this.issued!.token_id ?? '')}>${icon('copy')}</button>
-                <button class="small secondary icon-btn" title="copy activation example" aria-label="copy activation example"
-                  @click=${() => this.copy(this.keyActivationExample(this.issued!.token_id ?? ''))}>
-                  ${icon('copy')}
+                <button class="small secondary" @click=${() => this.copy(this.issued!.token_id ?? '', 'token id copied')}>${icon('copy')} copy token id</button>
+                <button class="small secondary"
+                  @click=${() => this.copy(this.keyActivationExample(this.issued!.token_id ?? ''), 'activation example copied')}>
+                  ${icon('copy')} copy activation example
                 </button>
               </div>
               <p class="muted">to use it, request a challenge and sign the decoded challenge bytes with the matching private key:</p>
@@ -630,18 +638,18 @@ PY`;
               <h3>token <span class="muted">expires ${new Date(this.issued.expires_at * 1000).toLocaleString()}</span></h3>
               <textarea class="token-out" readonly rows="3">${this.issued.token}</textarea>
               <div class="toolbar">
-                <button class="small icon-btn" title="copy token" aria-label="copy token" @click=${() => this.copy(this.issued!.token)}>${icon('copy')}</button>
-                <button class="small secondary icon-btn" title="copy MCP client config" aria-label="copy MCP client config"
-                  @click=${() => this.copy(this.clientConfig(this.issued!.token))}>
-                  ${icon('copy')}
+                <button class="small secondary" @click=${() => this.copy(this.issued!.token, 'token copied')}>${icon('copy')} copy token</button>
+                <button class="small secondary"
+                  @click=${() => this.copy(this.clientConfig(this.issued!.token), 'MCP client config copied')}>
+                  ${icon('copy')} copy MCP config
                 </button>
-                <button class="small secondary icon-btn" title="copy REST example" aria-label="copy REST example"
-                  @click=${() => this.copy(this.restExample(this.issued!.token))}>
-                  ${icon('copy')}
+                <button class="small secondary"
+                  @click=${() => this.copy(this.restExample(this.issued!.token), 'REST example copied')}>
+                  ${icon('copy')} copy REST example
                 </button>
-                <button class="small secondary icon-btn" title="copy agent prompt" aria-label="copy agent prompt"
-                  @click=${() => this.copy(this.agentPrompt(this.issued!.token, this.issued!.expires_at))}>
-                  ${icon('copy')}
+                <button class="small secondary"
+                  @click=${() => this.copy(this.agentPrompt(this.issued!.token, this.issued!.expires_at), 'agent prompt copied')}>
+                  ${icon('copy')} copy agent prompt
                 </button>
               </div>
               <p class="muted">agent prompt — paste into your agent's instructions:</p>
