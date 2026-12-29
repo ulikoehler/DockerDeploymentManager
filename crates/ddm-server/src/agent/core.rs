@@ -2516,6 +2516,30 @@ impl AgentCore {
                 self.justify(&claims, "token_revoke", &jti);
                 Ok(serde_json::json!(true))
             }
+            CryptoOp::RenameToken { token, jti, name } => {
+                let (claims, user) = self.token_user(&token)?;
+                let mut book = self.tokens.lock().unwrap();
+                let rec = book
+                    .records
+                    .iter()
+                    .find(|r| r.jti == jti)
+                    .ok_or_else(|| anyhow!("token not found"))?;
+                // Same rule as revoke: admins rename anything; a user may
+                // rename their own records but only from an unscoped
+                // session — a scoped token must not relabel siblings.
+                let allowed = user.is_admin() || (claims.scope.is_none() && rec.user == claims.sub);
+                if !allowed {
+                    bail!("cannot rename this token");
+                }
+                let label = name
+                    .map(|n| n.trim().chars().take(120).collect::<String>())
+                    .filter(|n| !n.is_empty());
+                let slot = book.records.iter_mut().find(|r| r.jti == jti).unwrap();
+                slot.name = label;
+                book.save()?;
+                self.justify(&claims, "token_rename", &jti);
+                Ok(serde_json::json!(true))
+            }
             CryptoOp::SetupNeeded => {
                 let file = self.users_file()?;
                 Ok(serde_json::json!({ "needed": file.users.is_empty() }))

@@ -285,6 +285,8 @@ export const apiPutGitopsConfig = (cfg: unknown) =>
 export const apiTokens = () => api<any[]>('/api/auth/tokens');
 export const apiRevokeToken = (jti: string) =>
   api(`/api/auth/tokens/${jti}`, { method: 'DELETE' });
+export const apiRenameToken = (jti: string, name: string | null) =>
+  api(`/api/auth/tokens/${jti}`, { method: 'PUT', body: { name } });
 export const apiSectionsRaw = () => api<any[]>('/api/commands/sections');
 export const apiSectionsMut = (op: unknown) =>
   api('/api/commands/sections', { method: 'POST', body: op });

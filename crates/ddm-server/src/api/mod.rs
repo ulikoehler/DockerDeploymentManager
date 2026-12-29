@@ -60,7 +60,10 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/auth/token-key/login", post(auth::token_key_login))
         .route("/api/auth/tokens", get(auth::tokens_list))
-        .route("/api/auth/tokens/:jti", delete(auth::revoke_token))
+        .route(
+            "/api/auth/tokens/:jti",
+            put(auth::rename_token).delete(auth::revoke_token),
+        )
         .route("/api/auth/logout-all", post(auth::logout_all))
         .route("/api/auth/ws-ticket", post(auth::ws_ticket))
         // users (admin)

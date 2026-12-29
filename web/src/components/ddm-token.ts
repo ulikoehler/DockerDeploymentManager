@@ -1,11 +1,12 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import {
-  apiIssueToken, apiMe, apiServices, apiTokens, apiRevokeToken, getToken, ServiceSummary,
+  apiIssueToken, apiMe, apiServices, apiTokens, apiRevokeToken, apiRenameToken,
+  getToken, ServiceSummary,
   apiPasskeys, apiPasskeyRegisterStart, apiPasskeyRegisterFinish, apiPasskeyDelete,
 } from '../api';
 import { createPasskeyCredential, passkeySupported } from '../passkeys';
-import { ddmConfirm } from '../dialog';
+import { ddmConfirm, ddmPrompt } from '../dialog';
 import { sharedStyles } from '../styles';
 import { icon } from '../icons';
 
@@ -178,6 +179,22 @@ export class DdmToken extends LitElement {
     try {
       await apiRevokeToken(jti);
       this.msg = 'revoked';
+      this.loadTokens();
+    } catch (e: any) {
+      this.msg = e.message;
+    }
+  }
+
+  private async renameToken(t: any) {
+    const name = await ddmPrompt(
+      `label for this ${t.kind === 'session' ? 'session' : 'token'} (empty clears)`,
+      t.name ?? '',
+      { title: 'Rename token' },
+    );
+    if (name === null) return;
+    try {
+      await apiRenameToken(t.jti, name.trim() || null);
+      this.msg = 'renamed';
       this.loadTokens();
     } catch (e: any) {
       this.msg = e.message;
@@ -682,7 +699,10 @@ PY`;
                       @click=${() => this.revoke(t.jti)}>${icon('logout')}</button>`
                   : ''}</td>
                 <td><span class="badge ${t.kind === 'session' ? 'muted' : ''}">${t.kind || 'token'}</span></td>
-                <td>${t.name ?? html`<span class="muted">—</span>`}</td>
+                <td>${t.name ?? html`<span class="muted">—</span>`}
+                  <button class="small icon-btn" style="margin-left:.3em"
+                    title="rename" aria-label="rename token"
+                    @click=${() => this.renameToken(t)}>${icon('edit')}</button></td>
                 <td>${t.user}${t.jti === this.myJti ? html` <span class="muted">(this session)</span>` : ''}</td>
                 <td class="muted" style="max-width:14em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
                   title=${t.ua ?? ''}>${t.ua ? this.shortUa(t.ua) : '—'}</td>

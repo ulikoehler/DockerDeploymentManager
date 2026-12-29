@@ -710,6 +710,14 @@ pub enum CryptoOp {
         token: String,
         jti: String,
     },
+    /// Rename a registered token/session record (`TokenRecord.name`).
+    /// Same permission rule as revoke: admins any, users their own from
+    /// an unscoped session. `name: None`/empty clears the label.
+    RenameToken {
+        token: String,
+        jti: String,
+        name: Option<String>,
+    },
     /// Exchange a minted token (short token or JWT) for a browser
     /// session. Resolves short tokens, verifies signature/expiry/
     /// revocation and rejects tokens whose scope sets
