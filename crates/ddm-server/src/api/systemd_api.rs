@@ -37,6 +37,27 @@ fn unit_matches_group(cfg: &AppConfig, unit: &str) -> Option<String> {
     None
 }
 
+/// The managed service that owns `<name>.service`, if any — the unit a
+/// service create/regen writes into the host systemd dir.
+fn unit_owned_service(cfg: &AppConfig, unit: &str) -> Option<String> {
+    let stem = unit.strip_suffix(".service")?;
+    crate::services::get_service(cfg, stem).ok()?;
+    Some(stem.to_string())
+}
+
+/// Non-admin gate for unit-level operations: the unit must match a
+/// configured systemd group *or* be the unit of a service the caller
+/// can access (mirrors the agent-side check and the journal rule).
+fn can_touch_unit(cfg: &AppConfig, user: &AuthUser, unit: &str) -> bool {
+    user.user.is_admin()
+        || unit_matches_group(cfg, unit).is_some()
+        || unit_owned_service(cfg, unit)
+            .map(|s| {
+                crate::permissions::can_access_service(&user.user, &s, cfg.security.default_access)
+            })
+            .unwrap_or(false)
+}
+
 /// Unit names are interpolated into shell scripts — only allow characters
 /// systemd itself permits (alphanumerics plus `_.@-`), nothing that could
 /// break out of quoting or carry path traversal.
@@ -113,7 +134,7 @@ pub async fn unit_restart(
     require_operator(&user)?;
     checked_unit(&unit)?;
     let cfg = state.config.get().await;
-    if unit_matches_group(&cfg, &unit).is_none() && !user.user.is_admin() {
+    if !can_touch_unit(&cfg, &user, &unit) {
         return Err(forbidden());
     }
     let id = state
@@ -261,7 +282,7 @@ pub async fn unit_logs(
     require_operator(&user)?;
     checked_unit(&unit)?;
     let cfg = state.config.get().await;
-    if unit_matches_group(&cfg, &unit).is_none() && !user.user.is_admin() {
+    if !can_touch_unit(&cfg, &user, &unit) {
         return Err(forbidden());
     }
     let text: String = state
