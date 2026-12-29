@@ -5932,3 +5932,92 @@ async fn instructions_md_is_public() {
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert!(text.contains("Docker Deployment Manager"));
 }
+
+#[tokio::test]
+async fn token_rename_updates_label() {
+    let h = harness().await;
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    let (_, viewer) = login(&h.app, "viewer", PASSWORD).await;
+
+    // mint a named token
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token",
+        Some(&admin),
+        Some(serde_json::json!({"name": "old-label", "ttl_minutes": 30})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    let jti = j
+        .pointer("/data/token_id")
+        .or_else(|| j.pointer("/data/jti"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    // find the record's jti via the token list when the mint response
+    // does not carry it
+    let jti = match jti {
+        Some(j) => j,
+        None => {
+            let (_, _, list) = call(&h.app, "GET", "/api/auth/tokens", Some(&admin), None).await;
+            list["data"].as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"].as_str() == Some("old-label"))
+                .and_then(|t| t["jti"].as_str())
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    // admin renames it
+    let (st, _, j) = call(
+        &h.app,
+        "PUT",
+        &format!("/api/auth/tokens/{jti}"),
+        Some(&admin),
+        Some(serde_json::json!({"name": "new-label"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+
+    let (_, _, list) = call(&h.app, "GET", "/api/auth/tokens", Some(&admin), None).await;
+    let rec = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["jti"].as_str() == Some(jti.as_str()))
+        .unwrap();
+    assert_eq!(rec["name"], "new-label");
+
+    // empty name clears the label
+    let (st, _, _) = call(
+        &h.app,
+        "PUT",
+        &format!("/api/auth/tokens/{jti}"),
+        Some(&admin),
+        Some(serde_json::json!({"name": ""})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, _, list) = call(&h.app, "GET", "/api/auth/tokens", Some(&admin), None).await;
+    let rec = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["jti"].as_str() == Some(jti.as_str()))
+        .unwrap();
+    assert!(rec["name"].is_null(), "name not cleared: {rec}");
+
+    // a different unprivileged user cannot rename admin's token
+    let (st, _, _) = call(
+        &h.app,
+        "PUT",
+        &format!("/api/auth/tokens/{jti}"),
+        Some(&viewer),
+        Some(serde_json::json!({"name": "hijack"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

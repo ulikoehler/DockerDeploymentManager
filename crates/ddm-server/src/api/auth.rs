@@ -534,6 +534,33 @@ pub async fn tokens_list(
     Ok(ok(v))
 }
 
+/// Rename a registered token/session record. Same permission rule as
+/// revoke (enforced agent-side): admins any, users their own.
+#[derive(Deserialize)]
+pub struct RenameTokenRequest {
+    /// New label; empty/`null` clears it. Trimmed, capped at 120 chars.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn rename_token(
+    user: AuthUser,
+    State(state): State<AppState>,
+    axum::extract::Path(jti): axum::extract::Path<String>,
+    Json(req): Json<RenameTokenRequest>,
+) -> Result<Json<crate::auth::SuccessResponse<bool>>, Response> {
+    state
+        .agent
+        .crypto(crate::agent::proto::CryptoOp::RenameToken {
+            token: user.token.clone(),
+            jti,
+            name: req.name,
+        })
+        .await
+        .map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
+    Ok(ok(true))
+}
+
 /// Revoke a minted token by jti — takes effect on the next request.
 pub async fn revoke_token(
     user: AuthUser,
