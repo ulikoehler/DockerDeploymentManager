@@ -1503,10 +1503,22 @@ impl AgentCore {
             ExecVerb::SystemdCommand { target, .. } | ExecVerb::SystemdRestart { target } => {
                 let (_c, u) = self.scoped_user(token, cfg)?;
                 Self::require_feature(&u, u.has_role("operator"), "operator role")?;
-                // Mirror the server: non-admin operators may only touch
-                // units covered by a configured group.
+                // Mirror the server: non-admin operators may touch units
+                // covered by a configured group, plus the unit of a
+                // service they can access (`<svc>.service`).
                 if let SystemdTarget::Unit(unit) = target {
-                    if !u.is_admin() && !unit_in_group(cfg, unit) {
+                    let own_unit = unit
+                        .strip_suffix(".service")
+                        .filter(|s| svc_ops::get_service(cfg, s).is_ok())
+                        .map(|s| {
+                            crate::permissions::can_access_service(
+                                &u,
+                                s,
+                                cfg.security.default_access,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !u.is_admin() && !own_unit && !unit_in_group(cfg, unit) {
                         bail!("unit outside configured systemd groups");
                     }
                 }

@@ -393,7 +393,8 @@ a fallback unless operational policy forbids it out-of-band.
   can never perform them, even at the agent socket. Container ids
   (health, logs, exec) are re-resolved to their owning compose project
   inside the agent, and systemd verbs re-check configured group
-  membership, so a compromised server cannot smuggle out-of-scope
+  membership (or ownership of the target service's own unit), so a
+  compromised server cannot smuggle out-of-scope
   targets. The agent's `Watch` event stream requires a valid token.
 - GitOps webhook deliveries are deduplicated (signature + body hash,
   10-minute window) and rate-limited (one accepted sync per 10 s) —
