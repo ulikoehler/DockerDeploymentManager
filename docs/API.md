@@ -240,7 +240,9 @@ bind-mounted so host-side units see the same files. Refs/URLs are validated
 | POST | `/api/systemd/units/{unit}/execute` | `{command_id}` |
 | GET  | `/api/systemd/units/{unit}/logs?lines=` | `journalctl -u` |
 
-Unit names must match a configured group's `unit_regex` (admins bypass).
+Unit names must match a configured group's `unit_regex` — or be the
+`<service>.service` unit of a service the caller can access (admins
+bypass).
 
 ## Generic commands
 

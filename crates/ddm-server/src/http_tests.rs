@@ -2949,6 +2949,60 @@ async fn systemd_unit_injection_rejected() {
 }
 
 #[tokio::test]
+async fn systemd_restart_allows_service_owned_unit() {
+    let h = harness().await;
+    let root = h._dir.path();
+    // a managed service whose unit matches no configured systemd group
+    let d = root.join("svc").join("lonely");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("docker-compose.yml"),
+        "services:\n  app:\n    image: alpine\n",
+    )
+    .unwrap();
+
+    let (_, admin) = login(&h.app, "admin", PASSWORD).await;
+    // services-scoped token: keeps operator, loses admin
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/auth/token",
+        Some(&admin),
+        Some(serde_json::json!({"services": ["lonely"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    let tok = j
+        .pointer("/data/token")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // the service's own unit is restartable without a group match
+    let (st, _, j) = call(
+        &h.app,
+        "POST",
+        "/api/systemd/units/lonely.service/restart",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "service-owned unit restart denied: {j}");
+
+    // a unit outside all groups and outside the token's services: denied
+    let (st, _, _) = call(
+        &h.app,
+        "POST",
+        "/api/systemd/units/other.service/restart",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn service_journal_view_download_and_gate() {
     // journalctl is mocked at the HostExec boundary: echo the -o format
     // back so view (cat) and download (short-iso) are distinguishable.
