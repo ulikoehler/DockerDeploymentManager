@@ -342,6 +342,11 @@ only public credential material. Passkeys are phishing-resistant because the
 browser binds them to `security.webauthn.rp_id`/origin — configure those
 values before enrolling production keys. Password login remains available as
 a fallback unless operational policy forbids it out-of-band.
+Without this configuration the only allowed origin is
+`http://localhost:8080`. Use the exact HTTPS origin (including any non-default
+port) in `origins`, and a matching host name in `rp_id`. A scoped token cannot
+manage passkeys; sign in with a normal user session instead. Registration
+errors are shown in the Passkeys section of the access tokens page.
 
 - `ddm-server agent` runs as root (or a uid with docker + systemd +
   host-exec capabilities) and owns: the JWT secret (`jwt_secret_env` is

@@ -4,7 +4,7 @@ import {
   apiLogin, apiTokenLogin, apiSetupStatus, apiSetupCreate, setToken, ApiError,
   apiPasskeyLoginStart, apiPasskeyLoginFinish,
 } from '../api';
-import { getPasskeyAssertion, passkeySupported } from '../passkeys';
+import { getPasskeyAssertion, passkeyErrorMessage, passkeySupported } from '../passkeys';
 import { icon } from '../icons';
 
 // The login form deliberately renders in light DOM (see createRenderRoot):
@@ -139,9 +139,7 @@ export class DdmLogin extends LitElement {
       setToken(r.token);
       this.dispatchEvent(new CustomEvent('login', { detail: r }));
     } catch (err) {
-      this.error = err instanceof ApiError
-        ? err.message
-        : err instanceof Error ? err.message : 'passkey login failed';
+      this.error = passkeyErrorMessage(err, 'authentication');
     } finally {
       this.busy = false;
     }

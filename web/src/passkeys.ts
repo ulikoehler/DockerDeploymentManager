@@ -26,6 +26,19 @@ export function passkeySupported(): boolean {
   return !!navigator.credentials?.create && !!navigator.credentials?.get;
 }
 
+export function passkeyErrorMessage(error: unknown, action: 'registration' | 'authentication'): string {
+  if (error instanceof Error) {
+    if (error.name === 'SecurityError') {
+      return 'Passkey security check failed. Use HTTPS (or localhost) and check security.webauthn.rp_id and origins in the server configuration.';
+    }
+    if (error.name === 'NotAllowedError') {
+      return `Passkey ${action} was cancelled or timed out. Please try again.`;
+    }
+    if (error.message) return error.message;
+  }
+  return `Passkey ${action} failed. Please try again.`;
+}
+
 export async function createPasskeyCredential(options: any): Promise<any> {
   const outer = clone(options);
   const publicKey = outer.publicKey ?? outer.public_key;

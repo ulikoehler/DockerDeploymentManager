@@ -3,9 +3,9 @@ import { customElement, state } from 'lit/decorators.js';
 import {
   apiIssueToken, apiMe, apiServices, apiTokens, apiRevokeToken, apiRenameToken,
   getToken, ServiceSummary,
-  apiPasskeys, apiPasskeyRegisterStart, apiPasskeyRegisterFinish, apiPasskeyDelete,
+  apiPasskeys, apiPasskeyRegisterStart, apiPasskeyRegisterFinish, apiPasskeyDelete, Passkey,
 } from '../api';
-import { createPasskeyCredential, passkeySupported } from '../passkeys';
+import { createPasskeyCredential, passkeyErrorMessage, passkeySupported } from '../passkeys';
 import { ddmConfirm, ddmPrompt } from '../dialog';
 import { sharedStyles } from '../styles';
 import { icon } from '../icons';
@@ -46,6 +46,18 @@ export class DdmToken extends LitElement {
       .checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 0.3em; }
       .checks label { display: flex; gap: 0.4em; align-items: center; }
       .token-out { width: 100%; font-family: ui-monospace, monospace; font-size: 0.8em; }
+      .passkey-header { display: flex; align-items: baseline; justify-content: space-between; gap: 1em; flex-wrap: wrap; }
+      .passkey-header h3 { margin: 0; }
+      .passkey-description { margin: 0.5em 0 1em; max-width: 65ch; line-height: 1.5; }
+      .passkey-list { display: grid; gap: 0.5em; margin: 1em 0; padding: 0; list-style: none; }
+      .passkey-item { display: flex; align-items: center; justify-content: space-between; gap: 1em; padding: 0.7em 0.85em; border: 1px solid var(--glass-border); border-radius: 10px; }
+      .passkey-details { min-width: 0; overflow-wrap: anywhere; }
+      .passkey-details strong, .passkey-details span { display: block; }
+      .passkey-details span { margin-top: 0.25em; }
+      .passkey-form { display: flex; align-items: end; gap: 0.7em; flex-wrap: wrap; margin-top: 1em; }
+      .passkey-form label { display: grid; gap: 0.35em; flex: 1 1 14em; }
+      .passkey-form input { width: 100%; }
+      .passkey-status { margin: 0.8em 0 0; overflow-wrap: anywhere; }
     `,
   ];
 
@@ -66,9 +78,11 @@ export class DdmToken extends LitElement {
   @state() private tokenName = '';
   @state() private usePublicKey = false;
   @state() private publicKey = '';
-  @state() private passkeys: any[] = [];
+  @state() private passkeys: Passkey[] | null = null;
   @state() private passkeyName = '';
   @state() private passkeyBusy = false;
+  @state() private passkeyMessage = '';
+  @state() private passkeyError = '';
   @state() private selServices = new Set<string>();
   @state() private selActions = new Set<string>();
   @state() private selOps = new Set<string>();
@@ -137,28 +151,29 @@ export class DdmToken extends LitElement {
   private async loadPasskeys() {
     try {
       this.passkeys = await apiPasskeys();
-    } catch {
-      this.passkeys = [];
+    } catch (error) {
+      this.passkeyError = error instanceof Error ? error.message : 'Could not load passkeys.';
     }
   }
 
   private async registerPasskey() {
     if (!passkeySupported()) {
-      this.msg = 'this browser does not support passkeys/WebAuthn';
+      this.passkeyError = 'Passkeys require a supported browser and HTTPS (or localhost).';
       return;
     }
     this.passkeyBusy = true;
-    this.msg = '';
+    this.passkeyMessage = '';
+    this.passkeyError = '';
     try {
       const label = this.passkeyName.trim();
       const start = await apiPasskeyRegisterStart(label || undefined);
       const credential = await createPasskeyCredential(start.options);
-      await apiPasskeyRegisterFinish(start.ceremony_id, credential);
+      const result = await apiPasskeyRegisterFinish(start.ceremony_id, credential);
+      this.passkeys = result.passkeys;
       this.passkeyName = '';
-      this.msg = 'passkey registered';
-      await this.loadPasskeys();
-    } catch (e: any) {
-      this.msg = e?.message ?? 'passkey registration failed';
+      this.passkeyMessage = 'Passkey registered.';
+    } catch (error) {
+      this.passkeyError = passkeyErrorMessage(error, 'registration');
     } finally {
       this.passkeyBusy = false;
     }
@@ -166,12 +181,17 @@ export class DdmToken extends LitElement {
 
   private async deletePasskey(id: string) {
     if (!(await ddmConfirm('remove this passkey? you can register it again afterwards', { danger: true }))) return;
+    this.passkeyBusy = true;
+    this.passkeyError = '';
+    this.passkeyMessage = '';
     try {
       await apiPasskeyDelete(id);
-      this.msg = 'passkey removed';
+      this.passkeyMessage = 'Passkey removed.';
       await this.loadPasskeys();
-    } catch (e: any) {
-      this.msg = e.message;
+    } catch (error) {
+      this.passkeyError = error instanceof Error ? error.message : 'Could not remove passkey.';
+    } finally {
+      this.passkeyBusy = false;
     }
   }
 
@@ -438,26 +458,31 @@ PY`;
       ${this.msg ? html`<p class="muted">${this.msg}</p>` : ''}
 
       <div class="card">
-        <h3>your passkeys</h3>
-        <p class="muted">passkeys let you sign in on the login page without a password. They are bound
-          to this host and require HTTPS (or localhost).</p>
-        ${this.passkeys.length
-          ? html`<table><thead><tr><th>name</th><th>created</th><th>credential</th><th></th></tr></thead>
-              <tbody>${this.passkeys.map((p) => html`<tr>
-                <td>${p.name || 'passkey'}</td>
-                <td class="muted">${p.created_at ? new Date(p.created_at * 1000).toLocaleString() : '—'}</td>
-                <td class="muted"><code>${String(p.id ?? '').slice(0, 18)}…</code></td>
-                <td><button class="small danger icon-btn" title="remove passkey" aria-label="remove passkey" @click=${() => this.deletePasskey(p.id)}>${icon('trash')}</button></td>
-              </tr>`)}</tbody></table>`
-          : html`<p class="muted">no passkeys registered yet</p>`}
-        <div class="row">
-          <input style="width:16em" maxlength="80" placeholder="passkey label (e.g. laptop)"
+        <div class="passkey-header"><h3>Passkeys</h3></div>
+        <p class="muted passkey-description">Sign in without a password using a passkey on your device or security key.
+          Passkeys require HTTPS (or localhost) and are bound to this host.</p>
+        ${this.passkeys === null
+          ? html`<p class="muted">${this.passkeyError ? 'Passkeys could not be loaded.' : 'Loading passkeys…'}</p>`
+          : this.passkeys.length
+          ? html`<ul class="passkey-list">${this.passkeys.map((p) => html`<li class="passkey-item">
+              <div class="passkey-details">
+                <strong>${p.name || 'Passkey'}</strong>
+                <span class="muted">Created ${p.created_at ? new Date(p.created_at * 1000).toLocaleString() : '—'} · ${String(p.id ?? '').slice(0, 18)}…</span>
+              </div>
+              <button type="button" class="small danger icon-btn" ?disabled=${this.passkeyBusy} title="remove passkey" aria-label=${`Remove ${p.name || 'passkey'}`} @click=${() => this.deletePasskey(p.id)}>${icon('trash')}</button>
+            </li>`)}</ul>`
+          : html`<p class="muted">No passkeys registered yet.</p>`}
+        <div class="passkey-form">
+          <label><span class="muted">Passkey label (optional)</span>
+          <input maxlength="80" placeholder="passkey label (e.g. laptop)"
             .value=${this.passkeyName}
-            @input=${(e: Event) => (this.passkeyName = (e.target as HTMLInputElement).value)}>
-          <button class="small icon-btn" ?disabled=${this.passkeyBusy || !passkeySupported()} title="register passkey" aria-label="register passkey" @click=${this.registerPasskey}>
-            ${icon('key')}${this.passkeyBusy ? '…' : 'register'}</button>
-          ${!passkeySupported() ? html`<span class="muted">not supported by this browser/context</span>` : ''}
+            @input=${(e: Event) => (this.passkeyName = (e.target as HTMLInputElement).value)}></label>
+          <button type="button" class="icon-btn" ?disabled=${this.passkeyBusy || !passkeySupported()} @click=${this.registerPasskey}>
+            ${icon('key')}${this.passkeyBusy ? 'Please wait…' : 'Register passkey'}</button>
         </div>
+        ${!passkeySupported() ? html`<p class="muted passkey-status">Passkeys require a supported browser and HTTPS (or localhost).</p>` : ''}
+        ${this.passkeyMessage ? html`<p class="ok-text passkey-status" role="status">${this.passkeyMessage}</p>` : ''}
+        ${this.passkeyError ? html`<p class="error passkey-status" role="alert">${this.passkeyError}</p>` : ''}
       </div>
 
       <div class="card">

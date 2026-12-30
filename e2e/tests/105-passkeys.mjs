@@ -6,6 +6,7 @@ import { CONFIG, sleep } from '../lib/harness.mjs';
 export default async function (h) {
   const { ctx, page } = h;
   const cdp = await page.createCDPSession();
+  const label = `e2e virtual key ${Date.now()}`;
   let authenticatorId = null;
   let registeredId = null;
 
@@ -28,28 +29,65 @@ export default async function (h) {
 
   try {
     await h.goto('/token');
-    const start = await page.evaluate(async () => {
+    const errorResult = await page.evaluate(async () => {
+      const tok = window.__deep('ddm-token');
+      const btn = [...tok.shadowRoot.querySelectorAll('button')]
+        .find((b) => /register passkey/i.test(b.textContent));
+      if (!btn || btn.disabled) return 'register button missing/disabled';
+      const originalFetch = window.fetch;
+      window.fetch = (input, init) => String(input).includes('/api/auth/passkey/register/start')
+        ? Promise.resolve(new Response(JSON.stringify({ success: false, error: 'test registration error' }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }))
+        : originalFetch(input, init);
+      try {
+        btn.click();
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return tok.shadowRoot.querySelector('[role=alert]')?.textContent?.trim() || '';
+      } finally {
+        window.fetch = originalFetch;
+      }
+    });
+    ctx.check('passkeys: registration errors appear beside the form',
+      errorResult === 'test registration error', errorResult);
+
+    const start = await page.evaluate(async (label) => {
       const tok = window.__deep('ddm-token');
       if (!tok || !tok.shadowRoot) return { err: 'token component missing' };
       const input = [...tok.shadowRoot.querySelectorAll('input')]
         .find((i) => /passkey label/i.test(i.placeholder || ''));
-      if (input) window.__setVal(input, 'e2e virtual key');
+      if (input) window.__setVal(input, label);
       const btn = [...tok.shadowRoot.querySelectorAll('button')]
         .find((b) => /register passkey/i.test(b.textContent) && !b.disabled);
       if (!btn) return { err: 'register button missing/disabled' };
       btn.click();
-      await new Promise((r) => setTimeout(r, 3500));
-      return { ok: true, text: tok.shadowRoot.textContent.slice(0, 300) };
-    });
+      return { ok: true };
+    }, label);
     ctx.check('passkeys: registration ceremony starts', start.ok === true, start.err || '');
 
+    try {
+      await page.waitForFunction(() => {
+        const root = window.__deep('ddm-token')?.shadowRoot;
+        return root?.querySelector('[role=status]')?.textContent.includes('Passkey registered')
+          || root?.querySelector('[role=alert]');
+      }, { timeout: 12000 });
+    } catch { /* reported by the checks below */ }
+    const registrationFeedback = await page.evaluate(() =>
+      window.__deep('ddm-token')?.shadowRoot?.querySelector('[role=alert]')?.textContent?.trim() || '');
     const keys = await h.api('/api/auth/passkeys');
     const list = keys.data?.passkeys || [];
-    registeredId = list.find((p) => p.name === 'e2e virtual key')?.id || list[0]?.id || null;
+    registeredId = list.find((p) => p.name === label)?.id || null;
     ctx.check('passkeys: virtual passkey registered', keys.status === 200 && !!registeredId,
-      `status=${keys.status} keys=${list.length}`);
+      `status=${keys.status} keys=${list.length} ${registrationFeedback}`);
 
     if (registeredId) {
+      await h.goto('/token');
+      const persisted = await page.evaluate((label) => {
+        const root = window.__deep('ddm-token')?.shadowRoot;
+        return !!root && [...root.querySelectorAll('.passkey-item strong')]
+          .some((element) => element.textContent.trim() === label);
+      }, label);
+      ctx.check('passkeys: registration remains visible after reload', persisted);
+
       // Sign out and use the passkey button on the document-level login form.
       await page.evaluate(() => sessionStorage.clear());
       await page.goto(`${CONFIG.url}/`, { waitUntil: 'networkidle0' });

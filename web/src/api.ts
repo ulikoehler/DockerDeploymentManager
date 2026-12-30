@@ -125,13 +125,18 @@ export const apiTokenLogin = (token: string) =>
   api<LoginResult>('/api/auth/token-login', { method: 'POST', body: { token } });
 export const apiPasskeyRegisterStart = (name?: string) =>
   api<any>('/api/auth/passkey/register/start', { method: 'POST', body: { name } });
+export interface Passkey {
+  id: string;
+  name: string | null;
+  created_at: number;
+}
 export const apiPasskeyRegisterFinish = (ceremonyId: string, credential: unknown) =>
-  api<any>('/api/auth/passkey/register/finish', {
+  api<{ passkeys: Passkey[] }>('/api/auth/passkey/register/finish', {
     method: 'POST',
     body: { ceremony_id: ceremonyId, credential },
   });
 export const apiPasskeys = () =>
-  api<{ passkeys: any[] }>('/api/auth/passkeys').then((r) => r.passkeys ?? []);
+  api<{ passkeys: Passkey[] }>('/api/auth/passkeys').then((r) => r.passkeys);
 export const apiPasskeyDelete = (id: string) =>
   api<any>(`/api/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' });
 export const apiPasskeyLoginStart = (name: string) =>
