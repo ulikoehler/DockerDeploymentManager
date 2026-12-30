@@ -5961,7 +5961,8 @@ async fn token_rename_updates_label() {
         Some(j) => j,
         None => {
             let (_, _, list) = call(&h.app, "GET", "/api/auth/tokens", Some(&admin), None).await;
-            list["data"].as_array()
+            list["data"]
+                .as_array()
                 .unwrap()
                 .iter()
                 .find(|t| t["name"].as_str() == Some("old-label"))
