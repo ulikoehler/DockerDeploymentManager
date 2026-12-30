@@ -527,7 +527,7 @@ pub struct SecurityConfig {
     /// `unrestricted` to disable the floor entirely.
     #[serde(default)]
     pub policy_floor: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_security_policies")]
     pub policies: HashMap<String, ComposePolicy>,
     /// Role required to write raw unit files. Default admin.
     #[serde(default = "default_unit_edit_role")]
@@ -584,24 +584,28 @@ fn default_unit_edit_role() -> String {
     "admin".to_string()
 }
 
+fn default_security_policies() -> HashMap<String, ComposePolicy> {
+    let mut policies = HashMap::new();
+    policies.insert("strict".to_string(), ComposePolicy::strict_defaults());
+    policies.insert(
+        "relaxed".to_string(),
+        ComposePolicy {
+            deny_privileged: true,
+            deny_host_namespaces: true,
+            deny_docker_socket: true,
+            ..ComposePolicy::strict_defaults()
+        },
+    );
+    policies
+}
+
 impl Default for SecurityConfig {
     fn default() -> Self {
-        let mut policies = HashMap::new();
-        policies.insert("strict".to_string(), ComposePolicy::strict_defaults());
-        policies.insert(
-            "relaxed".to_string(),
-            ComposePolicy {
-                deny_privileged: true,
-                deny_host_namespaces: true,
-                deny_docker_socket: true,
-                ..ComposePolicy::strict_defaults()
-            },
-        );
         Self {
             default_access: DefaultAccess::default(),
             default_policy: default_policy_name(),
             policy_floor: None,
-            policies,
+            policies: default_security_policies(),
             unit_edit_requires: default_unit_edit_role(),
             agent_socket: None,
             agent_peer_uid: None,
@@ -2281,6 +2285,17 @@ mod runtime_tests {
         let mut bad = cfg.clone();
         bad.runtime.users[1].socket = Some("relative.sock".into());
         assert!(validate_config(&bad).is_err());
+    }
+
+    #[test]
+    fn partial_security_config_keeps_default_policies() {
+        let cfg: AppConfig = serde_yaml::from_str(
+            "security:\n  webauthn:\n    rp_id: localhost\n    origins: [http://localhost:18091]\n",
+        )
+        .unwrap();
+        assert!(cfg.security.policies.contains_key("strict"));
+        assert!(cfg.security.policies.contains_key("relaxed"));
+        assert!(validate_config(&cfg).is_ok());
     }
 
     #[test]

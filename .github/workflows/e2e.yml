@@ -64,6 +64,10 @@ jobs:
             listen: 127.0.0.1:18090
             jwt_secret_env: DDM_JWT_SECRET
             token_ttl_minutes: 60
+          security:
+            webauthn:
+              rp_id: localhost
+              origins: [http://localhost:18090]
           paths:
             services_root: /tmp/ddm-e2e/services
             compose_file: docker-compose.yml
